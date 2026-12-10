@@ -33,11 +33,14 @@ RUN --mount=type=cache,target=/src/web/.next/cache npm run build:static
 # stage runs on the build platform and cross-compiles to $TARGETARCH without QEMU.
 FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS build
 WORKDIR /src
+# BRTEX: default to the mainland-China module proxy. Override with
+# --build-arg GOPROXY=https://proxy.golang.org,direct when building abroad.
+ARG GOPROXY=https://goproxy.cn,direct
 COPY go.mod go.sum ./
 # BRTEX vendors a patched norma: go.mod replaces it with ./norma, so the module
 # graph cannot resolve until that module file is present. Sources are copied below.
 COPY norma/go.mod norma/go.sum ./norma/
-RUN go mod download
+RUN GOPROXY="$GOPROXY" go mod download
 COPY . .
 # Reuse the frontend built above; build.sh skips its own frontend step.
 COPY --from=web /src/web/out ./server/webui/dist
@@ -48,6 +51,7 @@ ARG TARGETARCH
 # Same flags as the release binaries job (ARTEX_COMPRESS=0, -trimpath,
 # -X main.version), driven through build.sh so there is one build path.
 RUN --mount=type=cache,target=/root/.cache/go-build \
+    GOPROXY="${GOPROXY}" \
     ARTEX_SKIP_FRONTEND=1 \
     ARTEX_SKIP_NPM_CI=1 \
     ARTEX_COMPRESS=0 \
@@ -100,8 +104,10 @@ ARG DALFOX_SHA256_AMD64=c11cfd2f8261973f0a2a2a1eba5a147ce77712a29acfa6343f9847fb
 ARG DALFOX_SHA256_ARM64=fd56b0b7da2d06868cd73b504f41d21314629feffcd5bdc97718db1c9dd2fa70
 ARG SQLMAP_VERSION=1.9.9
 ARG SQLMAP_COMMIT=cceda39208b5aad478de2c3f731df4239d9881f6
-RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
-    && apt-get update && apt-get install -y --no-install-recommends \
+RUN export HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= NO_PROXY='*'; \
+    sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false update \
+    && apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false install -y --no-install-recommends \
       ca-certificates curl git unzip \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
@@ -173,13 +179,12 @@ RUN set -eux; \
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 ARG TARGETARCH
 # Common tools: ripgrep / curl / vim, plus a set of recon staples (add/remove as needed).
-RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
-    && apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates ripgrep curl wget vim git jq unzip xz-utils \
-      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-      arp-scan arping fping iproute2 netdiscover net-tools nfs-common \
-      python3-impacket python3-paramiko python3-scapy rpcbind sqlite3 xxd \
-      hashcat hydra john ncrack openssh-client ssh-audit sshpass \
+RUN export HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= NO_PROXY='*'; \
+    sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false update \
+    && packages="ca-certificates ripgrep curl wget vim git jq unzip xz-utils dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap arp-scan arping fping iproute2 netdiscover net-tools nfs-common python3-impacket python3-paramiko python3-scapy rpcbind sqlite3 xxd hashcat hydra john ncrack openssh-client ssh-audit sshpass" \
+    && { apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false install -y --no-install-recommends $packages \
+      || { sleep 5; apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false update; apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false install -y --no-install-recommends $packages; }; } \
     && rm -rf /var/lib/apt/lists/*
 # Python packages needed by agent-generated scripts
 RUN pip install --no-cache-dir --break-system-packages \
