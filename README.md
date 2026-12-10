@@ -16,7 +16,9 @@ BRTEX 是 ARTEX 的私有维护分支，宿主环境为自建 Docker + PostgreSQ
 
 ## 二、与上游相比改了什么
 
-本项目以 [Autumn-27 的 ARTEX](https://github.com/Autumn-27)（AGPL-3.0，闭源前最后的开源版本 v0.3.15 基线）为起点，并结合 [BaaRai/ARTEX](https://github.com/BaaRai/ARTEX) v0.7.0 的全部工程改进进行优化。上游的架构、流量抓包、图谱、归档等能力完整保留，BRTEX 在此基础上做了面向"长期无人值守运行 + 国内网络环境"的定向改造：
+本项目以 [Autumn-27 的 ARTEX](https://github.com/Autumn-27)（AGPL-3.0，闭源前最后的开源版本 v0.3.15 基线）为起点，并结合 [BaaRai/ARTEX](https://github.com/BaaRai/ARTEX) 最新主线进行优化。当前同步点为 `5967e8f0`（2026-12-09，`v0.7.1-582-g5967e8f0`）。上游的架构、流量抓包、图谱、归档等能力完整保留，BRTEX 在此基础上做了面向"长期无人值守运行 + 国内网络环境"的定向改造：
+
+本次上游同步必须保留以下 BRTEX 定制：断流续写与工具块修复、主 Agent 有界续跑、压缩重试与空正文失败、国内搜索、Unicode 配置清洗、Windows 归档复制回退，以及固定的 10 次/10 秒断流重试策略。BaaRai 新增的思考块/截断 fail-closed、工具 context 并发保护、结构化 MCP 内容回退和主 Agent 最小工具边界同时保留。
 
 ### 1. 断流不再中断任务
 
@@ -40,7 +42,7 @@ BRTEX 是 ARTEX 的私有维护分支，宿主环境为自建 Docker + PostgreSQ
 ### 4. 国内网络可用
 
 - `web_search` 新增 **Bing（cn.bing.com）** 与 **百度** 两个无密钥、国内直连后端，设置页可直接切换；
-- 镜像构建时 npm 走 npmmirror、apt 走阿里云镜像，纯源码可离线构建；
+- 镜像构建时 npm 走 npmmirror、Go 模块走 goproxy.cn、apt 走清华 TUNA，纯源码可在国内网络下构建；
 - LLM 配置中的 URL/密钥/代理会清洗不可见 Unicode 字符（零宽字符、BOM 等），这是"粘贴后一直解析失败"的常见来源。
 
 ### 5. 归档在 Windows 挂载点上可用
