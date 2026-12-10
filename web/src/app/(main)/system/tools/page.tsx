@@ -1,60 +1,40 @@
 "use client";
 
 import * as React from "react";
-import { toast } from "sonner";
+
 import { PlayIcon, PlusIcon, RotateCcwIcon, SaveIcon, SearchIcon, Trash2Icon } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Textarea } from "@/components/ui/textarea";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import { useQueryState } from "@/hooks/use-query-state";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import type { Agent, Tool } from "@/lib/types";
 
+import {
+  type CustomToolForm,
+  type CustomToolKind,
+  customToolDialogReducer,
+  type ExecState,
+  initialCustomToolDialogState,
+} from "./_state/custom-tool-dialog.reducer";
+import { createToolEditorState, type ParamRow, toolEditorReducer } from "./_state/tool-editor.reducer";
+import { initialToolsPageState, toolsPageReducer } from "./_state/tools-page.reducer";
+
 // Traffic tools are host tools gated by the global traffic capture switch: bindable, but
 // only usable when capture is on. Keep in sync with traffic.SeedToolMetas.
 const TRAFFIC_TOOL_KEYS = new Set(["traffic_search", "traffic_get"]);
-
-// paramRows flattens schema.properties into an ordered row list for editing.
-// name/type/required are read-only (welded to the Go handler); description/default
-// are editable. Non-scalar params (array/object) can't carry an editable default.
-// parentKey is set for rows that live inside an array param's items.properties.
-type ParamRow = {
-  name: string;
-  type: string;
-  required: boolean;
-  description: string;
-  defaultStr: string; // "" = no default declared
-  scalar: boolean;
-  parentKey?: string; // set when this is a sub-field of an array param's items
-};
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function toRows(schema: Record<string, any>): ParamRow[] {
@@ -65,7 +45,8 @@ function toRows(schema: Record<string, any>): ParamRow[] {
     const type = String(p?.type ?? "");
     const hasDefault = p != null && "default" in p && (p as Record<string, unknown>).default != null;
     rows.push({
-      name, type,
+      name,
+      type,
       required: required.has(name),
       description: String(p?.description ?? ""),
       defaultStr: hasDefault ? String((p as Record<string, unknown>).default) : "",
@@ -82,7 +63,8 @@ function toRows(schema: Record<string, any>): ParamRow[] {
           const subType = String((subP as Record<string, unknown>)?.type ?? "");
           const subHasDefault = subP != null && "default" in subP && subP.default != null;
           rows.push({
-            name: subName, type: subType,
+            name: subName,
+            type: subType,
             required: itemRequired.has(subName),
             description: String(subP?.description ?? ""),
             defaultStr: subHasDefault ? String(subP.default) : "",
@@ -157,19 +139,14 @@ function ToolEditor({
 }) {
   // traffic tools can't be bound/enabled until the global traffic capture switch is on.
   const trafficGated = TRAFFIC_TOOL_KEYS.has(tool.key) && !captureOn;
-  const [description, setDescription] = React.useState(tool.description);
-  const [bound, setBound] = React.useState<string[]>(tool.agents);
-  const [enabled, setEnabled] = React.useState(tool.enabled);
-  const [rows, setRows] = React.useState<ParamRow[]>(() => toRows(tool.schema));
-  const [saving, setSaving] = React.useState(false);
-
-  const setRow = (i: number, patch: Partial<ParamRow>) =>
-    setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...patch } : r)));
-  const toggleAgent = (k: string) =>
-    setBound((b) => (b.includes(k) ? b.filter((x) => x !== k) : [...b, k]));
+  const [state, dispatch] = React.useReducer(toolEditorReducer, tool, (initial) =>
+    createToolEditorState(initial, toRows(initial.schema)),
+  );
+  const { description, bound, enabled, rows } = state.form;
+  const saving = state.requests.save.pending;
 
   async function save() {
-    setSaving(true);
+    dispatch({ type: "request/started", key: "save" });
     try {
       await api.saveTool(tool.key, {
         description,
@@ -183,7 +160,7 @@ function ToolEditor({
     } catch (e) {
       toast.error(t("Save failed: {error}", { error: (e as Error).message }));
     } finally {
-      setSaving(false);
+      dispatch({ type: "request/finished", key: "save" });
     }
   }
   async function reset() {
@@ -211,31 +188,39 @@ function ToolEditor({
                   {after}
                 </>
               );
-            })()}{" "}
-            {t('Enable traffic capture under "System settings" first before binding it to agents and enabling it.')}
+            })()} {t(
+              'Enable traffic capture under "System settings" first before binding it to agents and enabling it.',
+            )}
           </div>
         )}
         {/* binding + switch */}
         <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
           <div className="grid gap-1.5">
-            <Label className="text-muted-foreground text-xs">{t("Bind agents (controls which agents get this tool)")}</Label>
+            <Label className="text-muted-foreground text-xs">
+              {t("Bind agents (controls which agents get this tool)")}
+            </Label>
             <div className="flex flex-wrap gap-3">
               {agents.map((ag) => (
-                <label key={ag.key} className="flex items-center gap-2 text-sm">
+                <div key={ag.key} className="flex items-center gap-2 text-sm">
                   <Checkbox
+                    aria-label={ag.name}
                     checked={bound.includes(ag.key)}
                     disabled={trafficGated}
-                    onCheckedChange={() => toggleAgent(ag.key)}
+                    onCheckedChange={() => dispatch({ type: "agentToggled", agent: ag.key })}
                   />
                   {ag.name}
                   <span className="text-muted-foreground font-mono text-xs">{ag.key}</span>
-                </label>
+                </div>
               ))}
               {agents.length === 0 && <span className="text-muted-foreground text-xs">{t("(no agents)")}</span>}
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <Switch checked={enabled} onCheckedChange={setEnabled} id={`en-${tool.key}`} />
+            <Switch
+              checked={enabled}
+              onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { enabled: v } })}
+              id={`en-${tool.key}`}
+            />
             <Label htmlFor={`en-${tool.key}`} className="text-sm">
               {t("Enable")}
             </Label>
@@ -249,7 +234,7 @@ function ToolEditor({
             className="font-mono text-xs"
             rows={6}
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onChange={(e) => dispatch({ type: "formFieldChanged", patch: { description: e.target.value } })}
           />
         </div>
 
@@ -262,9 +247,8 @@ function ToolEditor({
           {rows.map((r, i) => (
             <div
               key={(r.parentKey ?? "") + "." + r.name}
-              className={r.parentKey
-                ? "border-l-2 border-muted ml-3 pl-3 grid gap-2 py-2"
-                : "grid gap-2 rounded-md border p-3"
+              className={
+                r.parentKey ? "border-l-2 border-muted ml-3 pl-3 grid gap-2 py-2" : "grid gap-2 rounded-md border p-3"
               }
             >
               <div className="flex flex-wrap items-center gap-2">
@@ -278,9 +262,7 @@ function ToolEditor({
                     {t("Required")}
                   </Badge>
                 )}
-                {r.parentKey && (
-                  <span className="text-muted-foreground text-[10px]">{t("items sub-field")}</span>
-                )}
+                {r.parentKey && <span className="text-muted-foreground text-[10px]">{t("items sub-field")}</span>}
               </div>
               <div className="grid gap-2">
                 <div className="grid gap-1">
@@ -288,7 +270,7 @@ function ToolEditor({
                   <Input
                     className="text-xs"
                     value={r.description}
-                    onChange={(e) => setRow(i, { description: e.target.value })}
+                    onChange={(e) => dispatch({ type: "rowChanged", index: i, patch: { description: e.target.value } })}
                   />
                 </div>
                 <div className="grid gap-1">
@@ -298,7 +280,7 @@ function ToolEditor({
                     placeholder={r.scalar ? t("(empty = no default)") : t("scalars only")}
                     disabled={!r.scalar}
                     value={r.defaultStr}
-                    onChange={(e) => setRow(i, { defaultStr: e.target.value })}
+                    onChange={(e) => dispatch({ type: "rowChanged", index: i, patch: { defaultStr: e.target.value } })}
                   />
                 </div>
               </div>
@@ -357,9 +339,7 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
           {t("{count} calls", { count: tool.calls ?? 0 })}
         </Badge>
       </div>
-      <p className="text-muted-foreground line-clamp-1 h-4 text-xs">
-        {tool.description || t("(no description)")}
-      </p>
+      <p className="text-muted-foreground line-clamp-1 h-4 text-xs">{tool.description || t("(no description)")}</p>
       <div className="mt-auto flex flex-wrap gap-1 pt-1">
         {tool.agents.length === 0 && (
           <span className="text-muted-foreground text-[10px]">{t("(no agents bound)")}</span>
@@ -375,46 +355,56 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
 }
 
 export default function ToolsPage() {
-  const [tools, setTools] = React.useState<Tool[]>([]);
-  const [agents, setAgents] = React.useState<Agent[]>([]);
-  const [captureOn, setCaptureOn] = React.useState(false);
-  const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
-  const [customEdit, setCustomEdit] = React.useState<Tool | "new" | null>(null);
+  const [tab, setTab] = useQueryState("tab", "system", ["system", "custom"]);
+  const [state, dispatch] = React.useReducer(toolsPageReducer, initialToolsPageState);
+  const { tools, agents, captureOn } = state.data;
+  const { query } = state;
+  const { selectedKey, customEdit } = state.editing;
 
   const reload = React.useCallback(() => {
-    api.tools().then(setTools).catch(() => setTools([]));
+    api
+      .tools()
+      .then((tools) => dispatch({ type: "toolsLoaded", tools }))
+      .catch(() => dispatch({ type: "toolsLoaded", tools: [] }));
   }, []);
   React.useEffect(() => {
     reload();
-    api.agents().then(setAgents).catch(() => {});
-    api.settings().then((s) => setCaptureOn(!!s.traffic_capture)).catch(() => {});
+    api
+      .agents()
+      .then((agents) => dispatch({ type: "agentsLoaded", agents }))
+      .catch((error) => console.error("Failed to load agents for tools:", error));
+    api
+      .settings()
+      .then((s) => dispatch({ type: "captureLoaded", captureOn: !!s.traffic_capture }))
+      .catch((error) => console.error("Failed to load traffic capture settings:", error));
   }, [reload]);
 
-  const [query, setQuery] = React.useState("");
-
   const selected = tools.find((t) => t.key === selectedKey) ?? null;
-  const matchTool = React.useCallback((t: Tool) => {
-    const q = query.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      t.key.toLowerCase().includes(q) ||
-      t.description.toLowerCase().includes(q) ||
-      t.agents.some((a) => a.toLowerCase().includes(q))
-    );
-  }, [query]);
+  const matchTool = React.useCallback(
+    (t: Tool) => {
+      const q = query.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        t.key.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        t.agents.some((a) => a.toLowerCase().includes(q))
+      );
+    },
+    [query],
+  );
   const systemTools = tools.filter((t) => t.system && matchTool(t));
   const customTools = tools.filter((t) => !t.system && matchTool(t));
   const allSystemCount = tools.filter((t) => t.system).length;
   const allCustomCount = tools.filter((t) => !t.system).length;
-  // clicking a built-in tool opens the binding drawer; a custom tool opens its full editor.
-  const openTool = (t: Tool) => (t.system ? setSelectedKey(t.key) : setCustomEdit(t));
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">{t("Tools")}</h1>
-          <p className="text-muted-foreground text-sm">{t("Descriptions/bindings for system tools, plus custom tools (command/script/http)")}</p>
+          <p className="text-muted-foreground text-sm">
+            {t("Descriptions/bindings for system tools, plus custom tools (command/script/http)")}
+          </p>
         </div>
         <div className="relative w-64">
           <SearchIcon className="text-muted-foreground absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2" />
@@ -422,12 +412,12 @@ export default function ToolsPage() {
             className="h-8 pl-8 text-sm"
             placeholder={t("Search tool name, description, agent…")}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => dispatch({ type: "queryChanged", query: e.target.value })}
           />
         </div>
       </div>
 
-      <Tabs defaultValue="system">
+      <Tabs value={tab} onValueChange={setTab}>
         <TabsList>
           <TabsTrigger value="system">{t("System tools")}</TabsTrigger>
           <TabsTrigger value="custom">{t("Custom tools")}</TabsTrigger>
@@ -451,12 +441,14 @@ export default function ToolsPage() {
             <CardContent>
               {systemTools.length === 0 ? (
                 <p className="text-muted-foreground py-6 text-center text-sm">
-                  {query.trim() ? t("No matching system tools") : t("(no system tools yet, waiting for the backend seed)")}
+                  {query.trim()
+                    ? t("No matching system tools")
+                    : t("(no system tools yet, waiting for the backend seed)")}
                 </p>
               ) : (
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   {systemTools.map((t) => (
-                    <ToolGridCard key={t.key} tool={t} onClick={() => openTool(t)} />
+                    <ToolGridCard key={t.key} tool={t} onClick={() => dispatch({ type: "toolOpened", tool: t })} />
                   ))}
                 </div>
               )}
@@ -482,7 +474,7 @@ export default function ToolsPage() {
                         )}
                   </CardDescription>
                 </div>
-                <Button size="sm" onClick={() => setCustomEdit("new")}>
+                <Button size="sm" onClick={() => dispatch({ type: "customToolCreateStarted" })}>
                   <PlusIcon /> {t("Create custom tool")}
                 </Button>
               </div>
@@ -490,12 +482,14 @@ export default function ToolsPage() {
             <CardContent>
               {customTools.length === 0 ? (
                 <p className="text-muted-foreground py-6 text-center text-sm">
-                  {query.trim() ? t("No matching custom tools") : t("(no custom tools yet; click 'Create custom tool' in the top right)")}
+                  {query.trim()
+                    ? t("No matching custom tools")
+                    : t("(no custom tools yet; click 'Create custom tool' in the top right)")}
                 </p>
               ) : (
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   {customTools.map((t) => (
-                    <ToolGridCard key={t.key} tool={t} onClick={() => openTool(t)} />
+                    <ToolGridCard key={t.key} tool={t} onClick={() => dispatch({ type: "toolOpened", tool: t })} />
                   ))}
                 </div>
               )}
@@ -504,11 +498,8 @@ export default function ToolsPage() {
         </TabsContent>
       </Tabs>
 
-      <Sheet open={!!selected} onOpenChange={(o) => !o && setSelectedKey(null)}>
-        <SheetContent
-          side="right"
-          className="gap-0 p-0 data-[side=right]:w-[30vw] data-[side=right]:sm:max-w-[30vw]"
-        >
+      <Sheet open={!!selected} onOpenChange={(o) => !o && dispatch({ type: "toolEditorClosed" })}>
+        <SheetContent side="right" className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-lg">
           {selected && (
             <>
               <SheetHeader className="px-4">
@@ -521,7 +512,7 @@ export default function ToolsPage() {
                 agents={agents}
                 captureOn={captureOn}
                 onSaved={reload}
-                onClose={() => setSelectedKey(null)}
+                onClose={() => dispatch({ type: "toolEditorClosed" })}
               />
             </>
           )}
@@ -531,9 +522,9 @@ export default function ToolsPage() {
       <CustomToolDialog
         edit={customEdit}
         agents={agents}
-        onClose={() => setCustomEdit(null)}
+        onClose={() => dispatch({ type: "customEditorClosed" })}
         onSaved={() => {
-          setCustomEdit(null);
+          dispatch({ type: "customEditorClosed" });
           reload();
         }}
       />
@@ -542,18 +533,6 @@ export default function ToolsPage() {
 }
 
 // ---- custom tool editor ----
-
-type ExecState = {
-  command: string;
-  code: string;
-  method: string;
-  url: string;
-  headers: string;
-  body: string;
-  timeout_ms: string;
-  proxy: string;
-  use_recording_proxy: boolean;
-};
 
 function CustomToolDialog({
   edit,
@@ -568,54 +547,19 @@ function CustomToolDialog({
 }) {
   const isNew = edit === "new";
   const tool = edit && edit !== "new" ? edit : null;
-  const [key, setKey] = React.useState("");
-  const [description, setDescription] = React.useState("");
-  const [kind, setKind] = React.useState<"shell" | "command" | "script" | "http">("shell");
-  const [ex, setEx] = React.useState<ExecState>({
-    command: "", code: "", method: "GET", url: "", headers: "", body: "", timeout_ms: "", proxy: "", use_recording_proxy: false,
-  });
-  const [schemaText, setSchemaText] = React.useState("");
-  const [bound, setBound] = React.useState<string[]>([]);
-  const [deferred, setDeferred] = React.useState(false);
-  const [enabled, setEnabled] = React.useState(true);
-  const [saving, setSaving] = React.useState(false);
-  const [paramsText, setParamsText] = React.useState("");
-  const [testing, setTesting] = React.useState(false);
-  const [testResult, setTestResult] = React.useState<{ output: string; is_error: boolean } | null>(null);
+  const [state, dispatch] = React.useReducer(customToolDialogReducer, initialCustomToolDialogState);
+  const { key, description, kind, ex, schemaText, bound, deferred, enabled } = state.form;
+  const { paramsText, result: testResult } = state.test;
+  const saving = state.requests.save.pending;
+  const testing = state.requests.test.pending;
+  const setField = (patch: Partial<Omit<CustomToolForm, "ex">>) => dispatch({ type: "formFieldChanged", patch });
+  const setExField = (patch: Partial<ExecState>) => dispatch({ type: "execFieldChanged", patch });
 
   // (re)load form state when opening.
   React.useEffect(() => {
     if (!edit) return;
-    setParamsText(""); setTestResult(null);
-    if (edit === "new") {
-      setKey(""); setDescription(""); setKind("shell");
-      setEx({ command: "", code: "", method: "GET", url: "", headers: "", body: "", timeout_ms: "", proxy: "", use_recording_proxy: false });
-      setSchemaText(""); setBound([]); setDeferred(false); setEnabled(true);
-      return;
-    }
-    const t = edit;
-    const e = (t.exec ?? {}) as Record<string, unknown>;
-    setKey(t.key);
-    setDescription(t.description);
-    setKind((t.kind as "shell" | "command" | "script" | "http") ?? "shell");
-    setEx({
-      command: String(e.command ?? ""),
-      code: String(e.code ?? ""),
-      method: String(e.method ?? "GET"),
-      url: String(e.url ?? ""),
-      headers: e.headers ? JSON.stringify(e.headers, null, 2) : "",
-      body: String(e.body ?? ""),
-      timeout_ms: e.timeout_ms ? String(e.timeout_ms) : "",
-      proxy: String(e.proxy ?? ""),
-      use_recording_proxy: !!e.use_recording_proxy,
-    });
-    setSchemaText(t.schema && Object.keys(t.schema).length ? JSON.stringify(t.schema, null, 2) : "");
-    setBound(t.agents ?? []);
-    setDeferred(!!t.deferred);
-    setEnabled(t.enabled);
+    dispatch({ type: "editLoaded", edit });
   }, [edit]);
-
-  const toggleAgent = (k: string) => setBound((b) => (b.includes(k) ? b.filter((x) => x !== k) : [...b, k]));
 
   function buildExec(): Record<string, unknown> {
     if (kind === "shell") return {};
@@ -624,9 +568,21 @@ function CustomToolDialog({
     if (kind === "script") return { code: ex.code, timeout_ms: t };
     let headers: Record<string, string> = {};
     if (ex.headers.trim()) {
-      try { headers = JSON.parse(ex.headers); } catch { /* validated on save */ }
+      try {
+        headers = JSON.parse(ex.headers);
+      } catch {
+        /* validated on save */
+      }
     }
-    return { method: ex.method, url: ex.url, headers, body: ex.body, timeout_ms: t, proxy: ex.proxy, use_recording_proxy: ex.use_recording_proxy };
+    return {
+      method: ex.method,
+      url: ex.url,
+      headers,
+      body: ex.body,
+      timeout_ms: t,
+      proxy: ex.proxy,
+      use_recording_proxy: ex.use_recording_proxy,
+    };
   }
 
   async function save() {
@@ -636,10 +592,20 @@ function CustomToolDialog({
     }
     let schema: Record<string, unknown> = {};
     if (schemaText.trim()) {
-      try { schema = JSON.parse(schemaText); } catch { toast.error(t("Invalid parameter JSON Schema")); return; }
+      try {
+        schema = JSON.parse(schemaText);
+      } catch {
+        toast.error(t("Invalid parameter JSON Schema"));
+        return;
+      }
     }
     if (kind === "http" && ex.headers.trim()) {
-      try { JSON.parse(ex.headers); } catch { toast.error(t("Invalid headers JSON")); return; }
+      try {
+        JSON.parse(ex.headers);
+      } catch {
+        toast.error(t("Invalid headers JSON"));
+        return;
+      }
     }
     if (kind === "http") {
       const props = (schema as { properties?: Record<string, unknown> }).properties;
@@ -648,8 +614,16 @@ function CustomToolDialog({
         return;
       }
     }
-    setSaving(true);
-    const payload = { description, schema: kind === "shell" ? {} : schema, agents: bound, enabled, kind, exec: buildExec(), deferred: kind === "shell" ? false : deferred };
+    dispatch({ type: "request/started", key: "save" });
+    const payload = {
+      description,
+      schema: kind === "shell" ? {} : schema,
+      agents: bound,
+      enabled,
+      kind,
+      exec: buildExec(),
+      deferred: kind === "shell" ? false : deferred,
+    };
     try {
       if (isNew) await api.createCustomTool({ key: key.trim(), ...payload });
       else await api.updateCustomTool(tool!.key, payload);
@@ -658,7 +632,7 @@ function CustomToolDialog({
     } catch (e) {
       toast.error(t("Save failed: {error}", { error: (e as Error).message }));
     } finally {
-      setSaving(false);
+      dispatch({ type: "request/finished", key: "save" });
     }
   }
   async function del() {
@@ -676,21 +650,30 @@ function CustomToolDialog({
   async function runTest() {
     let params: Record<string, unknown> = {};
     if (paramsText.trim()) {
-      try { params = JSON.parse(paramsText); } catch { toast.error(t("Invalid test parameter JSON")); return; }
+      try {
+        params = JSON.parse(paramsText);
+      } catch {
+        toast.error(t("Invalid test parameter JSON"));
+        return;
+      }
     }
     if (kind === "http" && ex.headers.trim()) {
-      try { JSON.parse(ex.headers); } catch { toast.error(t("Invalid headers JSON")); return; }
+      try {
+        JSON.parse(ex.headers);
+      } catch {
+        toast.error(t("Invalid headers JSON"));
+        return;
+      }
     }
-    setTesting(true);
-    setTestResult(null);
+    dispatch({ type: "testStarted" });
     try {
       // key: a saved tool's stored secrets replace the masked placeholders.
       const r = await api.testCustomTool({ key: tool?.key, kind, exec: buildExec(), params });
-      setTestResult(r);
+      dispatch({ type: "testChanged", patch: { result: r } });
     } catch (e) {
-      setTestResult({ output: (e as Error).message, is_error: true });
+      dispatch({ type: "testChanged", patch: { result: { output: (e as Error).message, is_error: true } } });
     } finally {
-      setTesting(false);
+      dispatch({ type: "request/finished", key: "test" });
     }
   }
 
@@ -698,7 +681,7 @@ function CustomToolDialog({
     <Sheet open={!!edit} onOpenChange={(o) => !o && onClose()}>
       <SheetContent
         side="right"
-        className="flex flex-col gap-0 p-0 data-[side=right]:w-[45vw] data-[side=right]:sm:max-w-[45vw] data-[side=right]:min-w-[480px]"
+        className="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-2xl"
       >
         <SheetHeader className="px-4">
           <SheetTitle>{isNew ? t("Create custom tool") : t("Edit {key}", { key: tool?.key ?? "" })}</SheetTitle>
@@ -712,18 +695,25 @@ function CustomToolDialog({
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
           <div className="grid gap-1.5">
             <Label className="text-xs">{t("Key")}</Label>
-            <Input className="font-mono" placeholder={t("e.g. nmap_scan")} value={key} disabled={!isNew}
-              onChange={(e) => setKey(e.target.value)} />
+            <Input
+              className="font-mono"
+              placeholder={t("e.g. nmap_scan")}
+              value={key}
+              disabled={!isNew}
+              onChange={(e) => setField({ key: e.target.value })}
+            />
           </div>
           <div className="grid gap-1.5">
             <Label className="text-xs">{t("Description (sent to the model)")}</Label>
-            <Textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
+            <Textarea rows={2} value={description} onChange={(e) => setField({ description: e.target.value })} />
           </div>
 
           <div className="grid gap-1.5">
             <Label className="text-xs">{t("Type")}</Label>
-            <Select value={kind} onValueChange={(v) => setKind(v as "shell" | "command" | "script" | "http")}>
-              <SelectTrigger className="w-56"><SelectValue /></SelectTrigger>
+            <Select value={kind} onValueChange={(v) => setField({ kind: v as CustomToolKind })}>
+              <SelectTrigger className="w-56">
+                <SelectValue />
+              </SelectTrigger>
               <SelectContent>
                 <SelectItem value="shell">{t("shell (bash environment declaration)")}</SelectItem>
                 <SelectItem value="command">{t("command (shell command template)")}</SelectItem>
@@ -732,23 +722,39 @@ function CustomToolDialog({
               </SelectContent>
             </Select>
             {kind === "shell" && (
-              <p className="text-muted-foreground text-xs">{t("Suited to well-known tools like nmap, sqlmap, ffuf — the model already knows their usage; you only need to declare \"can be invoked in bash\". The name + description are appended to the Bash tool's description.")}</p>
+              <p className="text-muted-foreground text-xs">
+                {t(
+                  'Suited to well-known tools like nmap, sqlmap, ffuf — the model already knows their usage; you only need to declare "can be invoked in bash". The name + description are appended to the Bash tool\'s description.',
+                )}
+              </p>
             )}
           </div>
 
           {kind === "command" && (
             <div className="grid gap-1.5">
-              <Label className="text-xs">{t("Command template (placeholder {param}, e.g. nmap -p {ports} {target})")}</Label>
-              <Textarea className="font-mono text-xs" rows={2} value={ex.command}
-                onChange={(e) => setEx({ ...ex, command: e.target.value })} />
+              <Label className="text-xs">
+                {t("Command template (placeholder {param}, e.g. nmap -p {ports} {target})")}
+              </Label>
+              <Textarea
+                className="font-mono text-xs"
+                rows={2}
+                value={ex.command}
+                onChange={(e) => setExField({ command: e.target.value })}
+              />
             </div>
           )}
           {kind === "script" && (
             <div className="grid gap-1.5">
-              <Label className="text-xs">{t("Python body (params arrive via stdin JSON / os.environ[\"TOOL_X\"])")}</Label>
-              <Textarea className="font-mono text-xs" rows={10} value={ex.code}
-                placeholder={'import json,sys\nargs=json.load(sys.stdin)\nprint(...)'}
-                onChange={(e) => setEx({ ...ex, code: e.target.value })} />
+              <Label className="text-xs">
+                {t('Python body (params arrive via stdin JSON / os.environ["TOOL_X"])')}
+              </Label>
+              <Textarea
+                className="font-mono text-xs"
+                rows={10}
+                value={ex.code}
+                placeholder={"import json,sys\nargs=json.load(sys.stdin)\nprint(...)"}
+                onChange={(e) => setExField({ code: e.target.value })}
+              />
             </div>
           )}
           {kind === "http" && (
@@ -756,31 +762,53 @@ function CustomToolDialog({
               <div className="flex gap-2">
                 <div className="grid gap-1.5">
                   <Label className="text-xs">{t("Method")}</Label>
-                  <Input className="w-24" value={ex.method} onChange={(e) => setEx({ ...ex, method: e.target.value })} />
+                  <Input className="w-24" value={ex.method} onChange={(e) => setExField({ method: e.target.value })} />
                 </div>
                 <div className="grid flex-1 gap-1.5">
                   <Label className="text-xs">{t("URL (may contain {param})")}</Label>
-                  <Input className="font-mono text-xs" value={ex.url} onChange={(e) => setEx({ ...ex, url: e.target.value })} />
+                  <Input
+                    className="font-mono text-xs"
+                    value={ex.url}
+                    onChange={(e) => setExField({ url: e.target.value })}
+                  />
                 </div>
               </div>
               <div className="grid gap-1.5">
                 <Label className="text-xs">{t("Headers (JSON, may contain {param})")}</Label>
-                <Textarea className="font-mono text-xs" rows={2} value={ex.headers}
-                  placeholder={'{"Authorization": "Bearer {token}"}'} onChange={(e) => setEx({ ...ex, headers: e.target.value })} />
+                <Textarea
+                  className="font-mono text-xs"
+                  rows={2}
+                  value={ex.headers}
+                  placeholder={'{"Authorization": "Bearer {token}"}'}
+                  onChange={(e) => setExField({ headers: e.target.value })}
+                />
               </div>
               <div className="grid gap-1.5">
                 <Label className="text-xs">{t("Body (may contain {param})")}</Label>
-                <Textarea className="font-mono text-xs" rows={2} value={ex.body} onChange={(e) => setEx({ ...ex, body: e.target.value })} />
+                <Textarea
+                  className="font-mono text-xs"
+                  rows={2}
+                  value={ex.body}
+                  onChange={(e) => setExField({ body: e.target.value })}
+                />
               </div>
               <div className="flex items-center gap-4">
                 <div className="grid gap-1.5">
                   <Label className="text-xs">{t("Proxy URL (empty = direct)")}</Label>
-                  <Input className="font-mono text-xs w-56" value={ex.proxy} onChange={(e) => setEx({ ...ex, proxy: e.target.value })} />
+                  <Input
+                    className="font-mono text-xs w-56"
+                    value={ex.proxy}
+                    onChange={(e) => setExField({ proxy: e.target.value })}
+                  />
                 </div>
-                <label className="mt-4 flex items-center gap-2 text-sm">
-                  <Checkbox checked={ex.use_recording_proxy} onCheckedChange={(v) => setEx({ ...ex, use_recording_proxy: !!v })} />
+                <div className="mt-4 flex items-center gap-2 text-sm">
+                  <Checkbox
+                    aria-label={t("Use recording proxy")}
+                    checked={ex.use_recording_proxy}
+                    onCheckedChange={(v) => setExField({ use_recording_proxy: !!v })}
+                  />
                   {t("Use recording proxy")}
-                </label>
+                </div>
               </div>
             </div>
           )}
@@ -789,7 +817,12 @@ function CustomToolDialog({
             <div className="flex items-center gap-3">
               <div className="grid gap-1.5">
                 <Label className="text-xs">{t("Timeout (ms, empty = default)")}</Label>
-                <Input type="number" className="w-32" value={ex.timeout_ms} onChange={(e) => setEx({ ...ex, timeout_ms: e.target.value })} />
+                <Input
+                  type="number"
+                  className="w-32"
+                  value={ex.timeout_ms}
+                  onChange={(e) => setExField({ timeout_ms: e.target.value })}
+                />
               </div>
             </div>
           )}
@@ -801,9 +834,13 @@ function CustomToolDialog({
                   ? t("Parameter JSON Schema (required for http tools, must include properties)")
                   : t("Parameter JSON Schema (empty = a thin {args} shell is generated automatically)")}
               </Label>
-              <Textarea className="font-mono text-xs" rows={4} value={schemaText}
+              <Textarea
+                className="font-mono text-xs"
+                rows={4}
+                value={schemaText}
                 placeholder={'{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}'}
-                onChange={(e) => setSchemaText(e.target.value)} />
+                onChange={(e) => setField({ schemaText: e.target.value })}
+              />
             </div>
           )}
 
@@ -811,31 +848,46 @@ function CustomToolDialog({
             <Label className="text-muted-foreground text-xs">{t("Bind agents")}</Label>
             <div className="flex flex-wrap gap-3">
               {agents.map((a) => (
-                <label key={a.key} className="flex items-center gap-2 text-sm">
-                  <Checkbox checked={bound.includes(a.key)} onCheckedChange={() => toggleAgent(a.key)} />
-                  {a.name}<span className="text-muted-foreground font-mono text-xs">{a.key}</span>
-                </label>
+                <div key={a.key} className="flex items-center gap-2 text-sm">
+                  <Checkbox
+                    aria-label={a.name}
+                    checked={bound.includes(a.key)}
+                    onCheckedChange={() => dispatch({ type: "agentToggled", agent: a.key })}
+                  />
+                  {a.name}
+                  <span className="text-muted-foreground font-mono text-xs">{a.key}</span>
+                </div>
               ))}
             </div>
           </div>
 
           <div className="flex items-center gap-6">
-            <label className="flex items-center gap-2 text-sm">
-              <Switch checked={enabled} onCheckedChange={setEnabled} /> {t("Enable")}
-            </label>
+            <div className="flex items-center gap-2 text-sm">
+              <Switch aria-label={t("Enable")} checked={enabled} onCheckedChange={(v) => setField({ enabled: v })} />
+              {t("Enable")}
+            </div>
             {kind !== "shell" && (
-              <label className="flex items-center gap-2 text-sm">
-                <Switch checked={deferred} onCheckedChange={setDeferred} /> {t("deferred (enable only for many rarely-used tools)")}
-              </label>
+              <div className="flex items-center gap-2 text-sm">
+                <Switch
+                  aria-label={t("deferred (enable only for many rarely-used tools)")}
+                  checked={deferred}
+                  onCheckedChange={(v) => setField({ deferred: v })}
+                />
+                {t("deferred (enable only for many rarely-used tools)")}
+              </div>
             )}
           </div>
 
           {kind !== "shell" && (
             <div className="grid gap-1.5 rounded-md border p-3">
               <Label className="text-xs font-medium">{t("Test run (uses the current form, nothing is saved)")}</Label>
-              <Textarea className="font-mono text-xs" rows={2} value={paramsText}
+              <Textarea
+                className="font-mono text-xs"
+                rows={2}
+                value={paramsText}
                 placeholder={t('Sample params JSON, e.g. {"target":"example.com"}')}
-                onChange={(e) => setParamsText(e.target.value)} />
+                onChange={(e) => dispatch({ type: "testChanged", patch: { paramsText: e.target.value } })}
+              />
               <div>
                 <Button size="sm" variant="outline" onClick={runTest} disabled={testing}>
                   <PlayIcon /> {testing ? t("Running…") : t("Test run")}

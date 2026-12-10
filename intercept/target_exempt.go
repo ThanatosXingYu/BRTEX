@@ -26,7 +26,8 @@ var metadataAddrs = []netip.Addr{
 // checked here instead. A private unicast address is allowed: an internal
 // service the operator names on purpose (10.0.0.5:8080). Loopback, link-local
 // (169.254.0.0/16 holds the cloud metadata address 169.254.169.254; fe80::/10),
-// unspecified and multicast addresses are never accepted, nor are the metadata
+// unspecified, "this network" (0.0.0.0/8, which some stacks connect to the
+// local host) and multicast addresses are never accepted, nor are the metadata
 // addresses outside the link-local ranges. A host that is not an IP literal
 // passes: names are the void rule's business.
 func ValidateExemptionHost(host string) error {
@@ -41,6 +42,8 @@ func ValidateExemptionHost(host string) error {
 		kind = "a loopback"
 	case addr.IsUnspecified():
 		kind = "the unspecified"
+	case addr.Is4() && addr.As4()[0] == 0:
+		kind = `a "this network" (0.0.0.0/8)`
 	case addr.IsLinkLocalUnicast():
 		kind = "a link-local (metadata range)"
 	case addr.IsMulticast():
@@ -143,11 +146,15 @@ func (i *Interceptor) SetExemptions(list []db.TargetExemption, changedBy string)
 	return out, digest, nil
 }
 
-// exemptions is the exemption list as one gated call sees it.
+// exemptions is the exemption list as one gated call sees it. storedName holds
+// the host of every stored exemption: a stored exemption on the name on any of
+// its ports approves a lookup of the name (LookupAllowed), while a connection
+// needs one on its exact host and port (stored).
 type exemptions struct {
-	derived map[string]bool // db.TargetKey(host, port)
-	stored  map[string]bool
-	digest  string // of the stored list
+	derived    map[string]bool // db.TargetKey(host, port)
+	stored     map[string]bool
+	storedName map[string]bool // host as stored
+	digest     string          // of the stored list
 }
 
 func (i *Interceptor) loadExemptions() (exemptions, error) {
@@ -155,19 +162,21 @@ func (i *Interceptor) loadExemptions() (exemptions, error) {
 	if err != nil {
 		return exemptions{}, err
 	}
-	ex := exemptions{derived: map[string]bool{}, stored: map[string]bool{}, digest: digest}
+	ex := exemptions{derived: map[string]bool{}, stored: map[string]bool{}, storedName: map[string]bool{}, digest: digest}
 	for _, e := range i.DerivedExemptions() {
 		ex.derived[db.TargetKey(e.Host, e.Port)] = true
 	}
 	for _, e := range stored {
 		ex.stored[db.TargetKey(e.Host, e.Port)] = true
+		ex.storedName[e.Host] = true
 	}
 	return ex, nil
 }
 
 // IsNonPublicAddr reports whether addr is private (RFC1918, fc00::/7 unique
 // local), loopback, link-local (including 169.254.169.254 and fe80::/10),
-// unspecified, multicast, or a known instance-metadata address.
+// unspecified, "this network" (0.0.0.0/8), multicast, or a known
+// instance-metadata address.
 // Invalid addresses are treated as non-public (fail closed).
 func IsNonPublicAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {

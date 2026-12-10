@@ -142,7 +142,8 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	id, added, skipped, invalid, scopeErrs, err := cs.CreateCompanyWithScope(req.Name, req.Logo, req.Scope, "api")
+	// Operator API: the rules are an operator decision and may grant egress.
+	id, added, skipped, invalid, scopeErrs, err := cs.CreateCompanyWithScope(req.Name, req.Logo, req.Scope, "api", true)
 	if err != nil {
 		if errors.Is(err, db.ErrCompanyNameConflict) {
 			writeErr(w, http.StatusConflict, "Company name already exists")
@@ -231,10 +232,11 @@ func (s *Server) addCompanyScope(w http.ResponseWriter, r *http.Request) {
 	var added, skipped, invalid int
 	var errs []string
 	var mutationErr error
+	// Operator API: the rules are an operator decision and may grant egress.
 	if req.Reset {
-		added, invalid, errs, mutationErr = cs.UpdateScopeInputsChecked(id, req.Scope, req.Reason)
+		added, invalid, errs, mutationErr = cs.UpdateScopeInputsChecked(id, req.Scope, req.Reason, true)
 	} else {
-		added, skipped, invalid, errs, mutationErr = cs.AddScopeInputsChecked(id, req.Scope, req.Reason)
+		added, skipped, invalid, errs, mutationErr = cs.AddScopeInputsChecked(id, req.Scope, req.Reason, true)
 	}
 	if mutationErr != nil {
 		if errors.Is(mutationErr, db.ErrCompanyNotFound) {
@@ -477,11 +479,6 @@ func (s *Server) deleteAssets(w http.ResponseWriter, r *http.Request) {
 // =====================================================================
 
 func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
-	as := s.assetStore()
-	if as == nil {
-		writeErr(w, 503, "database unavailable")
-		return
-	}
 	var req struct {
 		TaskID int64 `json:"task_id"`
 		Assets []struct {
@@ -518,8 +515,18 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			Params []map[string]any `json:"params"`
 		} `json:"assets"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(w, r, &req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "Request body too large")
+			return
+		}
 		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	as := s.assetStore()
+	if as == nil {
+		writeErr(w, 503, "database unavailable")
 		return
 	}
 

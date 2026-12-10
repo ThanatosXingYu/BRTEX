@@ -5,7 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -145,7 +146,7 @@ func (m *Manager) reloadTamperHooks() {
 	}
 	rows, err := m.pg.ListTrafficTamperHooks()
 	if err != nil {
-		log.Printf("[traffic] tampering hooks not reloaded: %v", err)
+		slog.Warn("[traffic] tampering hooks not reloaded", "err", err)
 		return
 	}
 	defs := make([]traffic.HookDef, 0, len(rows))
@@ -161,11 +162,9 @@ func (m *Manager) reloadTamperHooks() {
 		defs = append(defs, d)
 	}
 	hs, loadErrs := traffic.CompileHooks(defs, db.TrafficTraceKey())
-	for id, msg := range decodeErrs {
-		loadErrs[id] = msg
-	}
+	maps.Copy(loadErrs, decodeErrs)
 	for id, msg := range loadErrs {
-		log.Printf("[traffic] tampering hook %d not loaded: %s", id, msg)
+		slog.Warn("[traffic] tampering hook not loaded", "hook_id", id, "msg", msg)
 	}
 	m.hookLoadErrs = loadErrs
 	m.hookSet.Store(hs)

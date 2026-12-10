@@ -4,8 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
-	"net"
+	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
@@ -34,7 +33,8 @@ func assetInterceptCandidates(item assetInputItem) (domains, ips, urls []string)
 	if item.URL != "" {
 		if u, err := url.Parse(item.URL); err == nil {
 			if h := u.Hostname(); h != "" {
-				if net.ParseIP(h) != nil {
+				// A zone-qualified IPv6 host is an IP too; net.ParseIP refuses it.
+				if _, ok := db.CanonicalInterceptIP(h); ok {
 					add(&ips, h)
 				} else {
 					add(&domains, h)
@@ -129,8 +129,37 @@ func insertAssetsRuleLoadFailure(err error) (actool.Result, bool) {
 	if err == nil {
 		return actool.Result{}, false
 	}
-	log.Printf("[insert_assets] intercept rules unavailable: %v", err)
+	slog.Warn("[insert_assets] intercept rules unavailable", "err", err)
 	return actool.Errorf("asset intercept rules are unavailable; insertion refused"), true
+}
+
+// triggerEnrichment hands one freshly inserted asset to the async enrichment
+// engine: a domain gets a DNS resolve, an HTTP service gets a probe. Only the
+// types the engine can act on are triggered — an IP, app, endpoint or non-HTTP
+// service has nothing to resolve or probe on its own.
+//
+// The trigger is best-effort by design: the engine dedups by cooldown, drops the
+// job when its queue is full, and gates both jobs on the target scope carried by
+// ctx: a lookup without a scope resolves nothing, and under a gated scope only a
+// name the scope approves when the job runs is resolved; a probe without a scope
+// dials nothing. A nil
+// engine — no manager, or a tool set built outside a worker run — is a no-op.
+func (t *ToolSet) triggerEnrichment(ctx context.Context, typ string, id int64, item assetInputItem) {
+	if t.enrich == nil || id <= 0 {
+		return
+	}
+	switch typ {
+	case "root_domain", "subdomain":
+		if host := strings.TrimSpace(item.Domain); host != "" {
+			t.enrich.ResolveDomain(ctx, id, host)
+		}
+	case "service":
+		// Only the HTTP branch (url set) has something to probe; a non-HTTP
+		// service carries no URL, so the empty check covers both.
+		if raw := strings.TrimSpace(item.URL); raw != "" {
+			t.enrich.ProbeSite(ctx, id, raw)
+		}
+	}
 }
 
 // insertAssets is the unified insert_assets agent tool.
@@ -216,7 +245,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				}, "type"),
 			},
 		}, "assets"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.as == nil {
 				return actool.Errorf("insert_assets is not enabled: AssetStore is not initialized"), nil
 			}
@@ -364,6 +393,9 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				results = append(results, result{Index: i, ID: id, Type: typ})
 				t.writes.Assets++
 				t.anchorOwner(id)
+				// Auto-completion is triggered only for an asset that was actually
+				// written: a gated or failed item must not be resolved or probed.
+				t.triggerEnrichment(ctx, typ, id, item)
 				if taskID > 0 {
 					var sourceNodeID *int64
 					if t.ownerNode > 0 {
@@ -398,6 +430,9 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				}
 			}
 
+			if len(results) > 0 && t.notify != nil {
+				t.notify()
+			}
 			return jsonResult(map[string]any{
 				"results": results,
 				"errors":  errs,
@@ -442,7 +477,9 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 				return actool.Errorf("failed to create/get company: " + err.Error()), nil
 			}
 			lines := splitLines(a.Scope)
-			added, skipped, invalid, errMsgs := t.cs.AddScope(companyID, lines, a.Reason)
+			// Agent-written rules attribute assets but are never copied into a
+			// task's sandbox egress by an operator company approval.
+			added, skipped, invalid, errMsgs := t.cs.AddScope(companyID, lines, a.Reason, false)
 			out := map[string]any{
 				"company_id": companyID,
 				"added":      added,
@@ -468,7 +505,7 @@ const taskScopeLabel = "coverage scope, not enforced"
 func (t *ToolSet) addTaskScope() actool.CoreTool {
 	return writeTool(
 		"add_task_scope",
-		"Add test scope to [this task] — "+taskScopeLabel+": it is the denominator of asset test coverage; nothing blocks a tool call outside it.\n"+
+		"Add test scope to [this task] — "+taskScopeLabel+": it is the denominator of asset test coverage; this tool does not grant network access. In Docker mode the proxy enforces operator-approved scope; use network_access for a network approval request.\n"+
 			"Supported kinds: company (all assets under the company) / root_domain (a whole root domain, including all subdomains) / subdomain (a single precise subdomain) / ip / cidr / icp / keyword.\n"+
 			"Note: hosts a worker touches one by one are [automatically] added to the scope by the system (precise subdomains), but they count toward coverage and list_untested_assets only under a declared domain or IP root (a root_domain/subdomain/ip/cidr goal target or scope added here or manually; a company/icp/keyword entry is not such a root); this tool is for [deliberate widening] — pulling in a whole root domain / whole company, or adding a specific subdomain/IP.\n"+
 			"value: for company pass the company name or id (the company must already exist); for root_domain/subdomain pass a domain; for ip/cidr pass an IP or range; for icp/keyword pass an ICP number or company keyword.\n"+
@@ -533,7 +570,7 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 		obj(map[string]any{
 			"type":      str("asset type filter (optional): root_domain/subdomain/service/app/endpoint/ip"),
 			"page":      intp("page number, starting at 1 (default 1)"),
-			"page_size": intp("entries per page (default 10)"),
+			"page_size": intp("entries per page (default 10, max 100)"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.as == nil {
@@ -548,12 +585,8 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 				PageSize int    `json:"page_size"`
 			}
 			_ = json.Unmarshal(in, &a)
-			if a.Page <= 0 {
-				a.Page = 1
-			}
-			if a.PageSize <= 0 {
-				a.PageSize = 10
-			}
+			a.Page = clampToolPage(a.Page)
+			a.PageSize = clampToolLimit(a.PageSize, 10)
 			offset := (a.Page - 1) * a.PageSize
 			assets, total, err := t.as.ListUntestedAssetsWithSources(t.taskID, strings.TrimSpace(a.Type), a.PageSize, offset)
 			if err != nil {
@@ -580,7 +613,7 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			"type":   str("asset type filter: root_domain|ip|subdomain|app|service|endpoint (a separate field, stackable with dsl; type alone is not enough for a query — dsl is still required)"),
 			"id":     intp("fetch directly by a single asset id (optional, mutually exclusive with dsl/type)"),
 			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "fetch directly by multiple asset ids (optional, mutually exclusive with dsl/type)"},
-			"limit":  intp("return cap, default 10 (optional)"),
+			"limit":  intp("return cap, default 10, max 100 (optional)"),
 			"offset": intp("pagination offset, default 0 (optional)"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -596,9 +629,8 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 				Offset int     `json:"offset"`
 			}
 			_ = json.Unmarshal(in, &a)
-			if a.Limit <= 0 {
-				a.Limit = 10
-			}
+			a.Limit = clampToolLimit(a.Limit, 10)
+			a.Offset = clampToolOffset(a.Offset)
 
 			var assets []*db.Asset
 			var err error
@@ -671,7 +703,7 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 // splitLines splits a multi-line string into non-empty trimmed lines.
 func splitLines(s string) []string {
 	var out []string
-	for _, line := range strings.Split(s, "\n") {
+	for line := range strings.SplitSeq(s, "\n") {
 		line = strings.TrimSpace(line)
 		if line != "" {
 			out = append(out, line)
@@ -683,6 +715,7 @@ func splitLines(s string) []string {
 // WorkerTools returns the tool set for a work agent.
 func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	return []actool.CoreTool{
+		t.networkAccess(), t.getIntentContext(),
 		// list_findings stays: check the task's confirmed findings before reporting, to
 		// avoid reporting the same finding twice.
 		t.listFindings(),
@@ -701,6 +734,10 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// Task credentials (#3): reuse user-declared test accounts, record
 		// self-registered ones so they are not forgotten.
 		t.saveTaskCredential(), t.listTaskCredentials(),
+		// Ghidra static analysis (optional sidecar; ARTEX_GHIDRA_URL). The tools
+		// report "not configured" instead of failing when the service is absent.
+		t.ghidraStatus(), t.ghidraAnalyze(), t.ghidraJob(), t.ghidraFunctions(),
+		t.ghidraDecompile(), t.ghidraStrings(), t.ghidraAttackSurface(),
 		// Cross-work review: a worker can also reuse other works' observations to avoid
 		// duplicate work.
 		// search_all_worker_traces: no need to know an intent_id first — fish out matching
@@ -711,6 +748,13 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// node_detail: once a worker has an intent_id/node id, it can look up that node's
 		// full detail (pairs with the review above).
 		t.nodeDetail(),
+		// knowledge_lookup: cite a stable ATT&CK/WSTG/CWE id when reporting a
+		// finding or a fact, or look up a test while executing an intent.
+		t.knowledgeLookup(),
+		// lease_status: check live per-host mutation leases before hitting lease conflicts.
+		t.leaseStatus(),
+		t.waitForLease(),
+		t.taskBriefTool(),
 		// The following tools are still [not given] to workers, reserved for
 		// planner/main (reading context, cross-work retrospection are planning duties; a
 		// worker only executes and writes back its single intent):
@@ -721,7 +765,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 // MainAgentTools returns the human-interface tool set.
 func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.networkAccess(), t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		t.expandDigest(), // cold-digest §6.1
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
 		// steer_work: the human can inject a course-correction instruction into a running
@@ -747,11 +791,19 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 // deduped by name (mainagent order wins). Used by the server to build a registry
 // for injecting domain tools into agents (Auto, custom) that don't own a per-task
 // ToolSet. The caller provides real stores; tools are callable at taskID=0 scope.
+//
+// The coverage-only tools are excluded: every instance here is task-less by
+// construction, so record_coverage/list_untested_assets can only answer
+// "requires a task context". Registering them would re-inject the tool into a
+// run whose own ToolSet deliberately dropped it (coverage_enabled=false).
 func (t *ToolSet) AllDomainTools() []actool.CoreTool {
 	seen := map[string]bool{}
 	var out []actool.CoreTool
 	all := append(append(t.MainAgentTools(), t.PlannerTools()...), t.WorkerTools()...)
 	for _, tool := range all {
+		if coverageOnlyTools[tool.Name()] {
+			continue
+		}
 		if !seen[tool.Name()] {
 			seen[tool.Name()] = true
 			out = append(out, tool)

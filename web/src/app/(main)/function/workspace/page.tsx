@@ -1,12 +1,15 @@
 "use client";
 
 import * as React from "react";
+
 import {
   DownloadIcon,
+  EyeIcon,
   FileIcon,
   FolderIcon,
   FolderPlusIcon,
   HardDriveIcon,
+  PencilIcon,
   RefreshCwIcon,
   SaveIcon,
   Trash2Icon,
@@ -16,85 +19,90 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import {
-  Sheet,
-  SheetContent,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { cn } from "@/lib/utils";
+import { useQueryState } from "@/hooks/use-query-state";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { formatBytes, formatShortDateTime } from "@/lib/format";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
-import { intlLocale, t } from "@/i18n";
+import { cn } from "@/lib/utils";
 
-function fmtSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`;
-}
-function fmtTime(ms: number): string {
-  return new Date(ms).toLocaleString(intlLocale, {
-    year: "2-digit",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+import {
+  WorkspaceImagePreview,
+  WorkspaceNoPreview,
+  WorkspaceTailPreview,
+  WorkspaceTextPreview,
+} from "./_components/file-preview";
+import { workspaceImageType, workspacePreviewKind } from "./_state/file-preview";
+import {
+  initialWorkspacePageState,
+  type WorkspaceEditorMode,
+  workspacePageReducer,
+} from "./_state/workspace-page.reducer";
 
-type EditState = {
-  file: WorkspaceFile;
-  content: string;
-  dirty: boolean;
-  saving: boolean;
-};
+/**
+ * What the file sheet shows: an image, the text preview and editor, the end of
+ * a file over the server's read limit, or a download prompt.
+ */
+function sheetView(file: WorkspaceFile): "image" | "text" | "tail" | "none" {
+  if (workspaceImageType(file.path)) return "image";
+  if (file.too_large) return "tail";
+  if (file.binary) return "none";
+  return "text";
+}
 
 export default function WorkspacePage() {
-  const [path, setPath] = React.useState("");
-  const [entries, setEntries] = React.useState<WorkspaceEntry[]>([]);
-  const [loading, setLoading] = React.useState(true);
-  const [edit, setEdit] = React.useState<EditState | null>(null);
-  const [mkdirOpen, setMkdirOpen] = React.useState(false);
-  const [mkdirName, setMkdirName] = React.useState("");
+  const [urlPath, setUrlPath] = useQueryState("path", "");
+  const [state, dispatch] = React.useReducer(workspacePageReducer, urlPath, (initialPath) => ({
+    ...initialWorkspacePageState,
+    path: initialPath,
+  }));
+  React.useEffect(() => {
+    dispatch({ type: "pathChanged", path: urlPath });
+  }, [urlPath]);
+  const path = urlPath;
+  const navigateTo = React.useCallback(
+    (nextPath: string) => {
+      setUrlPath(nextPath);
+      dispatch({ type: "pathChanged", path: nextPath });
+    },
+    [setUrlPath],
+  );
+  const { list } = state;
+  const { items: entries } = list;
+  // Counts as loading until the first listing settles (the list starts out idle).
+  const loading = list.loading || !list.loaded;
+  const { editor: edit, mkdir } = state;
   const uploadRef = React.useRef<HTMLInputElement>(null);
 
-  const load = React.useCallback(
-    (p: string) => {
-      setLoading(true);
-      api
-        .workspaceList(p)
-        .then((r) => {
-          setEntries(r.entries);
-          setPath(r.path);
-        })
-        .catch((e) => toast.error(t("Failed to read directory: {error}", { error: (e as Error).message })))
-        .finally(() => setLoading(false));
-    },
-    [],
-  );
+  const loadSequence = React.useRef(0);
+  const load = React.useCallback((p: string) => {
+    const sequence = ++loadSequence.current;
+    dispatch({ type: "list/loadStarted" });
+    api
+      .workspaceList(p)
+      .then((r) => {
+        if (sequence === loadSequence.current) {
+          dispatch({ type: "directoryLoaded", path: r.path, entries: r.entries });
+        }
+      })
+      .catch((e) => toast.error(t("Failed to read directory: {error}", { error: (e as Error).message })))
+      .finally(() => {
+        if (sequence === loadSequence.current) dispatch({ type: "list/loadFinished" });
+      });
+  }, []);
 
   React.useEffect(() => {
-    load("");
-  }, [load]);
+    load(path);
+    return () => {
+      loadSequence.current++;
+    };
+  }, [load, path]);
 
   const crumbs = React.useMemo(() => {
     const parts = path ? path.split("/") : [];
@@ -108,25 +116,30 @@ export default function WorkspacePage() {
   }, [path]);
 
   const openFile = (e: WorkspaceEntry) => {
+    // An image skips /workspace/read, which would read up to 2 MiB only to report it as binary.
+    if (workspaceImageType(e.path)) {
+      dispatch({ type: "fileOpened", file: { path: e.path, size: e.size, binary: true } });
+      return;
+    }
     api
       .workspaceRead(e.path)
-      .then((f) => setEdit({ file: f, content: f.content ?? "", dirty: false, saving: false }))
+      .then((f) => dispatch({ type: "fileOpened", file: f }))
       .catch((err) => toast.error(t("Failed to open file: {error}", { error: (err as Error).message })));
   };
 
   const saveFile = () => {
     if (!edit) return;
-    setEdit({ ...edit, saving: true });
+    dispatch({ type: "saveStarted" });
     api
       .workspaceWrite(edit.file.path, edit.content)
       .then(() => {
         toast.success(t("Saved"));
-        setEdit((cur) => (cur ? { ...cur, dirty: false, saving: false } : cur));
+        dispatch({ type: "saveSucceeded" });
         load(path);
       })
       .catch((err) => {
         toast.error(t("Save failed: {error}", { error: (err as Error).message }));
-        setEdit((cur) => (cur ? { ...cur, saving: false } : cur));
+        dispatch({ type: "saveFailed" });
       });
   };
 
@@ -159,19 +172,20 @@ export default function WorkspacePage() {
   };
 
   const doMkdir = () => {
-    const name = mkdirName.trim();
+    const name = mkdir.name.trim();
     if (!name) return;
     const target = path ? `${path}/${name}` : name;
     api
       .workspaceMkdir(target)
       .then(() => {
         toast.success(t("Directory created"));
-        setMkdirOpen(false);
-        setMkdirName("");
+        dispatch({ type: "directoryCreated" });
         load(path);
       })
       .catch((err) => toast.error(t("Create failed: {error}", { error: (err as Error).message })));
   };
+
+  const view = edit && sheetView(edit.file);
 
   return (
     <div className="flex flex-col gap-4">
@@ -184,7 +198,7 @@ export default function WorkspacePage() {
               {i > 0 && <span className="text-muted-foreground">/</span>}
               <button
                 type="button"
-                onClick={() => load(c.path)}
+                onClick={() => navigateTo(c.path)}
                 className={cn(
                   "max-w-[160px] truncate rounded px-1.5 py-0.5 hover:bg-accent",
                   i === crumbs.length - 1 ? "text-foreground font-medium" : "text-muted-foreground",
@@ -196,7 +210,7 @@ export default function WorkspacePage() {
           ))}
         </div>
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setMkdirOpen(true)}>
+          <Button variant="outline" size="sm" onClick={() => dispatch({ type: "mkdirOpenChanged", open: true })}>
             <FolderPlusIcon /> {t("New folder")}
           </Button>
           <Button variant="outline" size="sm" onClick={() => uploadRef.current?.click()}>
@@ -205,13 +219,7 @@ export default function WorkspacePage() {
           <Button variant="ghost" size="icon" className="size-8" onClick={() => load(path)} title={t("Refresh")}>
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} />
           </Button>
-          <input
-            ref={uploadRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => doUpload(e.target.files)}
-          />
+          <input ref={uploadRef} type="file" multiple className="hidden" onChange={(e) => doUpload(e.target.files)} />
         </div>
       </div>
 
@@ -239,7 +247,7 @@ export default function WorkspacePage() {
                   <TableCell>
                     <button
                       type="button"
-                      onClick={() => (e.dir ? load(e.path) : openFile(e))}
+                      onClick={() => (e.dir ? navigateTo(e.path) : openFile(e))}
                       className="flex items-center gap-2 text-left hover:underline"
                     >
                       {e.dir ? (
@@ -251,9 +259,11 @@ export default function WorkspacePage() {
                     </button>
                   </TableCell>
                   <TableCell className="text-muted-foreground text-right font-mono text-xs">
-                    {e.dir ? "—" : fmtSize(e.size)}
+                    {e.dir ? "—" : formatBytes(e.size)}
                   </TableCell>
-                  <TableCell className="text-muted-foreground text-xs">{fmtTime(e.mtime)}</TableCell>
+                  <TableCell className="text-muted-foreground text-xs">
+                    {formatShortDateTime(e.mtime, { year: true, seconds: false })}
+                  </TableCell>
                   <TableCell>
                     <div className="flex items-center justify-end gap-1">
                       {!e.dir && (
@@ -292,8 +302,8 @@ export default function WorkspacePage() {
       </Card>
 
       {/* File view / edit */}
-      <Sheet open={edit !== null} onOpenChange={(o) => !o && setEdit(null)}>
-        <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-2xl">
+      <Sheet open={edit !== null} onOpenChange={(o) => !o && dispatch({ type: "editorClosed" })}>
+        <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 data-[side=right]:sm:max-w-2xl">
           {edit && (
             <>
               <SheetHeader className="border-b p-4">
@@ -303,39 +313,61 @@ export default function WorkspacePage() {
                     {edit.file.path}
                   </span>
                 </SheetTitle>
-                <span className="text-muted-foreground text-xs">{fmtSize(edit.file.size)}</span>
+                <span className="text-muted-foreground text-xs">{formatBytes(edit.file.size)}</span>
               </SheetHeader>
 
-              {edit.file.binary || edit.file.too_large ? (
-                <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-                  <p className="text-muted-foreground text-sm">
-                    {edit.file.too_large
-                      ? t("File too large for online preview/editing.")
-                      : t("Binary file; online preview/editing is not supported.")}
-                  </p>
-                  <Button variant="outline" onClick={() => api.workspaceDownload(edit.file.path)}>
-                    <DownloadIcon /> {t("Download file")}
-                  </Button>
-                </div>
-              ) : (
+              {view === "image" && (
+                <WorkspaceImagePreview
+                  key={edit.file.path}
+                  path={edit.file.path}
+                  size={edit.file.size}
+                  type={workspaceImageType(edit.file.path) ?? ""}
+                />
+              )}
+              {view === "tail" && (
+                <WorkspaceTailPreview key={edit.file.path} path={edit.file.path} size={edit.file.size} />
+              )}
+              {view === "none" && (
+                <WorkspaceNoPreview
+                  path={edit.file.path}
+                  message={t("Binary file; online preview/editing is not supported.")}
+                />
+              )}
+              {view === "text" && (
                 <>
-                  <div className="min-h-0 flex-1 p-3">
-                    <Textarea
-                      value={edit.content}
-                      onChange={(ev) => setEdit({ ...edit, content: ev.target.value, dirty: true })}
-                      spellCheck={false}
-                      className="h-full min-h-[50vh] resize-none font-mono text-xs leading-relaxed"
-                    />
-                  </div>
+                  <Tabs
+                    value={edit.mode}
+                    onValueChange={(mode) => dispatch({ type: "editorModeChanged", mode: mode as WorkspaceEditorMode })}
+                    className="min-h-0 flex-1 gap-0"
+                  >
+                    <div className="border-b px-3 py-2">
+                      <TabsList>
+                        <TabsTrigger value="preview">
+                          <EyeIcon /> {t("Preview")}
+                        </TabsTrigger>
+                        <TabsTrigger value="edit">
+                          <PencilIcon /> {t("Edit")}
+                        </TabsTrigger>
+                      </TabsList>
+                    </div>
+                    <TabsContent value="preview" className="flex min-h-0 flex-col">
+                      <WorkspaceTextPreview content={edit.content} kind={workspacePreviewKind(edit.file.path)} />
+                    </TabsContent>
+                    <TabsContent value="edit" className="min-h-0 p-3">
+                      <Textarea
+                        value={edit.content}
+                        onChange={(ev) => dispatch({ type: "editorContentChanged", content: ev.target.value })}
+                        spellCheck={false}
+                        className="h-full min-h-[50vh] resize-none font-mono text-xs leading-relaxed"
+                      />
+                    </TabsContent>
+                  </Tabs>
                   <SheetFooter className="flex-row items-center justify-between border-t p-3">
                     <span className="text-muted-foreground text-xs">
                       {edit.dirty ? t("Unsaved changes") : t("In sync")}
                     </span>
                     <div className="flex gap-2">
-                      <Button
-                        variant="outline"
-                        onClick={() => api.workspaceDownload(edit.file.path)}
-                      >
+                      <Button variant="outline" onClick={() => api.workspaceDownload(edit.file.path)}>
                         <DownloadIcon /> {t("Download")}
                       </Button>
                       <Button onClick={saveFile} disabled={!edit.dirty || edit.saving}>
@@ -351,23 +383,23 @@ export default function WorkspacePage() {
       </Sheet>
 
       {/* New folder */}
-      <Dialog open={mkdirOpen} onOpenChange={setMkdirOpen}>
+      <Dialog open={mkdir.open} onOpenChange={(open) => dispatch({ type: "mkdirOpenChanged", open })}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
             <DialogTitle>{t("New folder")}</DialogTitle>
           </DialogHeader>
           <Input
             autoFocus
-            value={mkdirName}
-            onChange={(e) => setMkdirName(e.target.value)}
+            value={mkdir.name}
+            onChange={(e) => dispatch({ type: "mkdirNameChanged", name: e.target.value })}
             onKeyDown={(e) => e.key === "Enter" && doMkdir()}
             placeholder={t("Folder name")}
           />
           <DialogFooter>
-            <Button variant="outline" onClick={() => setMkdirOpen(false)}>
+            <Button variant="outline" onClick={() => dispatch({ type: "mkdirOpenChanged", open: false })}>
               {t("Cancel")}
             </Button>
-            <Button onClick={doMkdir} disabled={!mkdirName.trim()}>
+            <Button onClick={doMkdir} disabled={!mkdir.name.trim()}>
               {t("Create")}
             </Button>
           </DialogFooter>

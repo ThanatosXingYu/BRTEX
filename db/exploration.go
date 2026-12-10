@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -291,7 +292,11 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 	if origin == "" {
 		origin = "planner"
 	}
-	return s.AddNode("intent", payload, priority, "open", origin, anchors)
+	normalized, err := normalizeIntentSchedule(payload)
+	if err != nil {
+		return 0, err
+	}
+	return s.AddNode("intent", normalized, priority, "open", origin, anchors)
 }
 
 // AddGoal writes a goal node (state open).
@@ -864,6 +869,36 @@ ORDER BY id DESC LIMIT $4`, s.expID, kind, before, limit+1)
 	return nodes, hasMore, nil
 }
 
+// CollectKindPages accumulates every newest-first page returned by fetch until
+// no older pages remain.
+func CollectKindPages(fetch func(before int64) ([]*Node, bool, error)) ([]*Node, error) {
+	var all []*Node
+	var before int64
+	for {
+		page, hasMore, err := fetch(before)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, page...)
+		if !hasMore || len(page) == 0 {
+			return all, nil
+		}
+		nextBefore := page[len(page)-1].ID
+		if nextBefore <= 0 || (before > 0 && nextBefore >= before) {
+			return all, nil
+		}
+		before = nextBefore
+	}
+}
+
+// ListAllByKind returns every node of a kind (newest-first) by paging through
+// ListByKindPage instead of stopping at a single fixed limit.
+func (s *ExplorationStore) ListAllByKind(kind string, pageSize int) ([]*Node, error) {
+	return CollectKindPages(func(before int64) ([]*Node, bool, error) {
+		return s.ListByKindPage(kind, before, pageSize)
+	})
+}
+
 // listByKindPageFiltered is ListByKindPage with an optional summary keyword
 // filter (payload->>'summary' ILIKE %q%). Fetches one extra row so the caller can
 // probe hasMore. Empty q = no filter. Newest-first by id.
@@ -922,7 +957,11 @@ WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID).Scan(&n)
 
 // GetNode returns one node of this exploration by id (nil, nil if not found).
 func (s *ExplorationStore) GetNode(id int64) (*Node, error) {
-	n, err := scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID))
+	return s.GetNodeContext(context.Background(), id)
+}
+
+func (s *ExplorationStore) GetNodeContext(ctx context.Context, id int64) (*Node, error) {
+	n, err := scanNode(s.db.QueryRowContext(ctx, `SELECT `+nodeCols+` FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -1211,6 +1250,60 @@ WHERE e.exploration_id=$1 AND e.rel=$2 AND n.kind='finding'`, s.expID, RelYields
 	return out, rows.Err()
 }
 
+// FactOnlyIntent is one intent that yielded facts and no finding — the measurable
+// form of «proved but not registered».
+type FactOnlyIntent struct {
+	IntentID int64
+	Summary  string
+	Facts    int
+}
+
+// FactOnlyIntents returns the intents of this exploration that yielded at least one
+// fact node and zero finding nodes, newest first, capped at limit.
+//
+// Why it exists: on the run record, three runs out of twelve had EVERY
+// fact-producing intent register nothing (3/3, 3/3, 2/2 — llm/agent logs of the
+// 2026-11-22 stand). Facts were proven, findings never reached the registry, and
+// nothing in the graph connected the two, so the planner could not notice.
+// The counter is deliberately about the intent, not the fact: a fact carries no
+// "this is a defect" flag, while an intent that produced facts has finished work
+// whose result the planner can judge.
+//
+// limit<=0 falls back to 10: a planner round acts on a handful, and the whole
+// point is a nudge, not an inventory.
+func (s *ExplorationStore) FactOnlyIntents(limit int) ([]FactOnlyIntent, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := s.db.Query(`SELECT i.id, COALESCE(i.payload->>'summary',''), count(*)
+FROM exploration_edges e
+JOIN exploration_nodes i ON i.id=e.src_id AND i.exploration_id=e.exploration_id
+JOIN exploration_nodes d ON d.id=e.dst_id AND d.exploration_id=e.exploration_id
+WHERE e.exploration_id=$1 AND e.rel=$2 AND d.kind=$3
+  AND i.state IN ('done','blocked','exhausted','stopped')
+  AND NOT EXISTS (
+    SELECT 1 FROM exploration_edges e2
+    JOIN exploration_nodes f ON f.id=e2.dst_id AND f.exploration_id=e2.exploration_id
+    WHERE e2.exploration_id=e.exploration_id AND e2.src_id=e.src_id
+      AND e2.rel=$2 AND f.kind='finding')
+GROUP BY i.id, 2
+ORDER BY i.id DESC
+LIMIT $4`, s.expID, RelYields, KindFact, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FactOnlyIntent
+	for rows.Next() {
+		var r FactOnlyIntent
+		if err := rows.Scan(&r.IntentID, &r.Summary, &r.Facts); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // FindingIntentsTerminal is the inherited-history variant: it returns finding
 // lineage only when the producing intent has reached an immutable terminal
 // state. This keeps a source task's live worker topology private.
@@ -1313,7 +1406,7 @@ func (s *ExplorationStore) ClaimIntentToken(id int64, owner string) (string, err
 		return "", err
 	}
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1, unclaim_token=$4, last_heartbeat_at=now()
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID, token)
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open' AND `+intentReadySQL, owner, id, s.expID, token)
 	if err != nil {
 		return "", err
 	}
@@ -1773,8 +1866,7 @@ FROM activity WHERE exploration_id=$1 AND id>$2 ORDER BY id LIMIT $3`, s.expID, 
 // row 1). ok is false when no recorded activity carries any of them. The match
 // is literal and case-sensitive: evidence has to quote the recorded output, not
 // paraphrase it. Callers pass only substantive lines, so a command name alone
-// cannot tie a claim to an activity. The activity's timestamp bounds the search
-// for a proxy capture of the same bytes.
+// cannot tie a claim to an activity.
 func (s *ExplorationStore) ActivityContainingEvidence(nodeID int64, lines []string) (id int64, createdAt time.Time, ok bool, err error) {
 	if nodeID <= 0 || len(lines) == 0 {
 		return 0, time.Time{}, false, nil
@@ -1794,6 +1886,289 @@ ORDER BY id DESC LIMIT 1`, s.expID, nodeID, lines).Scan(&id, &createdAt)
 		return 0, time.Time{}, false, err
 	}
 	return id, createdAt, true, nil
+}
+
+// evidenceMaxToolResults bounds the tool_result rows one evidence lookup
+// examines, newest first.
+const evidenceMaxToolResults = 20
+
+// evidenceMaxToolInputs bounds the earlier tool_use rows one evidence lookup
+// reads to check that the quoted lines were not the agent's own input. A
+// lookup with more candidate rows refuses every result.
+const evidenceMaxToolInputs = 500
+
+// ToolResultActivityContainingEvidence returns the newest tool_result activity
+// recorded for nodeID in THIS exploration whose summary or detail contains one
+// of the given verbatim evidence lines, provided that none of the lines it
+// contains occurs in the input of a tool call of this exploration recorded
+// before it (its own call, with the same tool_use_id, included). Text the
+// agent wrote into a tool's input (a heredoc, echo, printf, or a file written
+// by one call and read back by another) is not an observation. echoed is true
+// when a result contained a line but every such result was refused that way.
+// Restricting to kind='tool_result' ensures assistant prose or thinking rows
+// cannot corroborate tool_output facts.
+//
+// The result returned must also hold every quoted line of the evidence
+// (EvidenceLinesIn), so free text cannot ride along with one real output line:
+// all of them in that one result, the one recorded as provenance. incomplete
+// is true when no result qualified and one that was not refused as an echo
+// lacked a quoted line.
+func (s *ExplorationStore) ToolResultActivityContainingEvidence(nodeID int64, lines, quoted []string) (id int64, createdAt time.Time, ok, echoed, incomplete bool, err error) {
+	if nodeID <= 0 || len(lines) == 0 {
+		return 0, time.Time{}, false, false, false, nil
+	}
+	type result struct {
+		id        int64
+		createdAt time.Time
+		matched   []string
+	}
+	rows, err := s.db.Query(`SELECT id, created_at,
+       array_to_string(ARRAY(SELECT line FROM unnest($3::text[]) AS line
+                             WHERE strpos(COALESCE(a.detail,''), line) > 0
+                                OR strpos(COALESCE(a.summary,''), line) > 0), E'\n')
+FROM activity a
+WHERE exploration_id=$1 AND node_id=$2 AND kind='tool_result'
+  AND EXISTS (SELECT 1 FROM unnest($3::text[]) AS line
+              WHERE strpos(COALESCE(a.detail,''), line) > 0
+                 OR strpos(COALESCE(a.summary,''), line) > 0)
+ORDER BY id DESC LIMIT $4`, s.expID, nodeID, lines, evidenceMaxToolResults)
+	if err != nil {
+		return 0, time.Time{}, false, false, false, err
+	}
+	var results []result
+	for rows.Next() {
+		var r result
+		var matched string
+		if err := rows.Scan(&r.id, &r.createdAt, &matched); err != nil {
+			rows.Close()
+			return 0, time.Time{}, false, false, false, err
+		}
+		r.matched = strings.Split(matched, "\n")
+		results = append(results, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, time.Time{}, false, false, false, err
+	}
+	if len(results) == 0 {
+		return 0, time.Time{}, false, false, false, nil
+	}
+	inputs, complete, err := s.toolInputsQuoting(results[0].id, lines)
+	if err != nil {
+		return 0, time.Time{}, false, false, false, err
+	}
+	if !complete {
+		return 0, time.Time{}, false, true, false, nil
+	}
+	for _, r := range results {
+		if linesInToolInputs(r.matched, inputs, r.id) {
+			echoed = true
+			continue
+		}
+		holds, err := s.ToolResultContainsQuotedLines(r.id, quoted)
+		if err != nil {
+			return 0, time.Time{}, false, false, false, err
+		}
+		if holds {
+			return r.id, r.createdAt, true, false, false, nil
+		}
+		incomplete = true
+	}
+	return 0, time.Time{}, false, echoed && !incomplete, incomplete, nil
+}
+
+// evidenceWholeLineRunes is the length below which a quoted evidence line must
+// equal a whole output line; agent.factEvidenceMinRunes uses the same value.
+const evidenceWholeLineRunes = 12
+
+// EvidenceLinesIn reports whether output holds every quoted line. A line is
+// compared without its leading and trailing whitespace, and a blank line is
+// skipped. A line of evidenceWholeLineRunes runes or more may be any part of
+// the output; a shorter line ("ok", "}") must equal a whole output line, also
+// trimmed, so a short fragment cannot be found inside a longer word.
+func EvidenceLinesIn(output string, quoted []string) bool {
+	var whole map[string]bool
+	for _, q := range quoted {
+		q = strings.TrimSpace(q)
+		if q == "" {
+			continue
+		}
+		if len([]rune(q)) >= evidenceWholeLineRunes {
+			if !strings.Contains(output, q) {
+				return false
+			}
+			continue
+		}
+		if whole == nil {
+			whole = map[string]bool{}
+			for line := range strings.SplitSeq(output, "\n") {
+				whole[strings.TrimSpace(line)] = true
+			}
+		}
+		if !whole[q] {
+			return false
+		}
+	}
+	return true
+}
+
+// ToolResultContainsQuotedLines reports whether activityID is a tool_result of
+// THIS exploration whose detail, or else whose summary, holds every quoted
+// line (EvidenceLinesIn).
+func (s *ExplorationStore) ToolResultContainsQuotedLines(activityID int64, quoted []string) (bool, error) {
+	var summary, detail string
+	err := s.db.QueryRow(`SELECT COALESCE(summary,''), COALESCE(detail,'') FROM activity
+WHERE exploration_id=$1 AND id=$2 AND kind='tool_result'`, s.expID, activityID).Scan(&summary, &detail)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return EvidenceLinesIn(detail, quoted) || EvidenceLinesIn(summary, quoted), nil
+}
+
+// toolInput is the text of a recorded tool call's input.
+type toolInput struct {
+	id   int64
+	text string
+}
+
+// toolInputsQuoting returns the tool_use rows of this exploration recorded
+// before activity beforeID that may contain one of lines: the SQL filter keeps
+// a row that holds the longest run of each line's characters that JSON never
+// escapes, so it cannot drop a row whose decoded input holds the line. Each
+// row's text is its decoded JSON strings and its input as written. complete
+// is false when more than evidenceMaxToolInputs rows qualify.
+func (s *ExplorationStore) toolInputsQuoting(beforeID int64, lines []string) (inputs []toolInput, complete bool, err error) {
+	anchors := make([]string, len(lines))
+	for i, line := range lines {
+		anchors[i] = jsonSafeRun(line)
+	}
+	rows, err := s.db.Query(`SELECT id, COALESCE(detail,'') FROM activity a
+WHERE exploration_id=$1 AND kind='tool_use' AND id < $2
+  AND EXISTS (SELECT 1 FROM unnest($3::text[]) AS anchor WHERE strpos(COALESCE(a.detail,''), anchor) > 0)
+ORDER BY id DESC LIMIT $4`, s.expID, beforeID, anchors, evidenceMaxToolInputs+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var in toolInput
+		var detail string
+		if err := rows.Scan(&in.id, &detail); err != nil {
+			return nil, false, err
+		}
+		in.text = detail + "\n" + jsonStrings(detail)
+		inputs = append(inputs, in)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(inputs) > evidenceMaxToolInputs {
+		return nil, false, nil
+	}
+	return inputs, true, nil
+}
+
+// linesInToolInputs reports whether one of lines occurs in a tool input
+// recorded before activity beforeID.
+func linesInToolInputs(lines []string, inputs []toolInput, beforeID int64) bool {
+	for _, in := range inputs {
+		if in.id >= beforeID {
+			continue
+		}
+		for _, line := range lines {
+			if line != "" && strings.Contains(in.text, line) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// jsonSafeRun returns the longest run of s made of printable ASCII that no JSON
+// encoder escapes (everything but " \ / < > &). Any JSON text whose decoded
+// strings hold s holds that run verbatim.
+func jsonSafeRun(s string) string {
+	best, start := "", -1
+	for i := 0; i <= len(s); i++ {
+		safe := i < len(s) && s[i] >= 0x20 && s[i] < 0x7f && !strings.ContainsRune(`"\/<>&`, rune(s[i]))
+		if safe && start < 0 {
+			start = i
+		}
+		if !safe && start >= 0 {
+			if i-start > len(best) {
+				best = s[start:i]
+			}
+			start = -1
+		}
+	}
+	return best
+}
+
+// jsonStrings returns every string value of a JSON document, one per line, or
+// "" when detail is not JSON.
+func jsonStrings(detail string) string {
+	var v any
+	if json.Unmarshal([]byte(detail), &v) != nil {
+		return ""
+	}
+	var sb strings.Builder
+	var walk func(any)
+	walk = func(x any) {
+		switch t := x.(type) {
+		case string:
+			sb.WriteString(t)
+			sb.WriteByte('\n')
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		case map[string]any:
+			for _, e := range t {
+				walk(e)
+			}
+		}
+	}
+	walk(v)
+	return sb.String()
+}
+
+// ActivityMatchesProvenance checks that activityID exists in THIS task's
+// exploration with the expected provenance kind: when wantOperator is true,
+// the row must be a human turn (worker='user' AND kind='user'); otherwise it
+// must be a recorded tool_result row.
+func (s *ExplorationStore) ActivityMatchesProvenance(activityID int64, wantOperator bool) (bool, error) {
+	if activityID <= 0 {
+		return false, nil
+	}
+	var ok bool
+	var err error
+	if wantOperator {
+		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM activity
+WHERE exploration_id=$1 AND id=$2 AND worker='user' AND kind='user')`, s.expID, activityID).Scan(&ok)
+	} else {
+		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM activity
+WHERE exploration_id=$1 AND id=$2 AND kind='tool_result')`, s.expID, activityID).Scan(&ok)
+	}
+	return ok, err
+}
+
+// OperatorActivityContainingQuote matches the full quote in a human turn on
+// this intent. A worker can also emit kind=user when it asks for help.
+func (s *ExplorationStore) OperatorActivityContainingQuote(nodeID int64, quote string) (id int64, err error) {
+	if nodeID <= 0 || quote == "" {
+		return 0, nil
+	}
+	err = s.db.QueryRow(`SELECT id FROM activity
+WHERE exploration_id=$1 AND node_id=$2 AND worker='user' AND kind='user'
+  AND (strpos(summary,$3)>0 OR strpos(detail,$3)>0)
+ORDER BY id DESC LIMIT 1`, s.expID, nodeID, quote).Scan(&id)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return id, err
 }
 
 // ActivityListForTerminalIntent is the inherited, incremental-read boundary.
@@ -2305,4 +2680,10 @@ func (s *ExplorationStore) ActivityByIDsForTerminalIntents(ids []int64) ([]Activ
 // exploration node is deleted). taskID and nodeID may be 0 (stored as NULL).
 func (s *ExplorationStore) AddStandaloneFinding(taskID, nodeID int64, vulnclass, name, severity, summary, evidence, worker string, assetIDs []int64) (int64, error) {
 	return s.db.AddFinding(taskID, nodeID, vulnclass, name, severity, summary, evidence, worker, assetIDs)
+}
+
+// UpdateNodePayload updates a node's JSON payload and bumps content_version.
+func (s *ExplorationStore) UpdateNodePayload(id int64, raw json.RawMessage) error {
+	_, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, string(raw), id, s.expID)
+	return err
 }

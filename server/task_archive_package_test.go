@@ -217,7 +217,7 @@ func TestTaskArchiveStageCopyFallbackOnRenameFailure(t *testing.T) {
 	}
 	original := stageRename
 	t.Cleanup(func() { stageRename = original })
-	stageRename = func(_, _ string) error { return errors.New("injected rename failure") }
+	stageRename = func(_ *os.Root, _, _ string) error { return errors.New("injected rename failure") }
 
 	stage, err := stageTaskArchiveFiles(dataDir, 1, "42", 73)
 	if err != nil {

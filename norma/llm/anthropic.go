@@ -57,7 +57,7 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	// only when thinking is actively "enabled"; any other mode (incl. "disabled")
 	// strips them so Anthropic does not reject the request.
 	thinkingType := p.cfg.ThinkingType
-	thinkingEnabled := thinkingType != ""
+	thinkingEnabled := thinkingType == "enabled"
 	if req.Thinking != "" {
 		thinkingType = req.Thinking
 		thinkingEnabled = req.Thinking == "enabled"
@@ -372,6 +372,24 @@ func filterThinkingBlocks(msgs []Message, thinkingEnabled bool) []Message {
 				}
 			}
 			content = filtered
+		} else {
+			// Keep thinking/redacted_thinking blocks ordered before text/tool_use
+			// blocks as required by Anthropic.
+			var thinkingBlocks []ContentBlock
+			var otherBlocks []ContentBlock
+			for _, b := range content {
+				if b.Type == BlockThinking || b.Type == BlockRedactedThinking {
+					thinkingBlocks = append(thinkingBlocks, b)
+				} else {
+					otherBlocks = append(otherBlocks, b)
+				}
+			}
+			if len(thinkingBlocks) > 0 && len(otherBlocks) > 0 {
+				reordered := make([]ContentBlock, 0, len(content))
+				reordered = append(reordered, thinkingBlocks...)
+				reordered = append(reordered, otherBlocks...)
+				content = reordered
+			}
 		}
 		if len(content) == 0 {
 			continue // empty content array is rejected by Anthropic — drop it

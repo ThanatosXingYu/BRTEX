@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -92,8 +94,19 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	} else if sub == "sessions" {
 		base = agent.EnsureSessionDir(s.m.dir, id)
 	}
-	dir := filepath.Join(base, "uploads")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	root, err := os.OpenRoot(s.m.dir)
+	if err != nil {
+		writeErr(w, 500, "failed to open workspace root: "+err.Error())
+		return
+	}
+	defer root.Close()
+	relBase, err := filepath.Rel(s.m.dir, base)
+	if err != nil || relBase == "." || relBase == ".." || strings.HasPrefix(relBase, ".."+string(filepath.Separator)) || filepath.IsAbs(relBase) {
+		writeErr(w, 500, "invalid upload base directory")
+		return
+	}
+	relDir := filepath.Join(relBase, "uploads")
+	if err := ensureRootRealDir(root, relDir, 0o755); err != nil {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
 	}
@@ -127,51 +140,15 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
-		dest, err := uniqueUploadPath(dir, name)
+		finalName, err := saveRootChatUpload(root, relDir, name, hdr)
 		if err != nil {
 			writeErr(w, 500, "Save failed: "+err.Error())
 			return
 		}
-		if err := saveUpload(hdr, dest); err != nil {
-			writeErr(w, 500, "Save failed: "+err.Error())
-			return
-		}
-		base := filepath.Base(dest)
-		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
+		abs := filepath.Join(base, "uploads", finalName)
+		out = append(out, chatAttachment{Name: finalName, Path: "uploads/" + finalName, Size: hdr.Size, Abs: abs})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
-}
-
-// uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,
-// so re-uploading the same filename never clobbers a prior attachment.
-func uniqueUploadPath(dir, name string) (string, error) {
-	if dest, ok, err := uploadPathFree(filepath.Join(dir, name)); err != nil || ok {
-		return dest, err
-	}
-	ext := filepath.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
-	for i := 1; i <= maxUploadNameTries; i++ {
-		cand := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-		dest, ok, err := uploadPathFree(cand)
-		if err != nil || ok {
-			return dest, err
-		}
-	}
-	return "", fmt.Errorf("no free name for upload %q", name)
-}
-
-// uploadPathFree reports whether path can be created. ok is false when a file
-// or a symlink (including a dangling one) is already there. Any other Lstat
-// error is returned so the caller stops.
-func uploadPathFree(path string) (dest string, ok bool, err error) {
-	_, err = os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return path, true, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	return "", false, nil
 }
 
 // composeAgentMessage appends an attachment manifest to the user's message so the agent
@@ -212,4 +189,106 @@ func humanBytes(n int64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
+}
+
+// ensureRootRealDir creates each missing component of relDir inside root via
+// root.Mkdir and verifies via root.Lstat that every component (including the
+// final directory) is a real directory, never a symlink.
+func ensureRootRealDir(root *os.Root, relDir string, perm os.FileMode) error {
+	clean := filepath.Clean(relDir)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+		return fmt.Errorf("invalid relative directory %q", relDir)
+	}
+	parts := strings.Split(filepath.ToSlash(clean), "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = filepath.Join(cur, part)
+		}
+		if err := root.Mkdir(cur, perm); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		fi, err := root.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("path %q is not a real directory", cur)
+		}
+	}
+	fi, err := root.Lstat(clean)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("path %q is not a real directory", clean)
+	}
+	return nil
+}
+
+// saveRootChatUpload chooses a free filename inside root/relDir via root.Lstat
+// and writes the uploaded stream via root.OpenFile(..., O_WRONLY|O_CREATE|O_EXCL, 0644),
+// preventing symlink traversal or overwrites even if the worker owns the workspace.
+func saveRootChatUpload(root *os.Root, relDir, name string, hdr *multipart.FileHeader) (string, error) {
+	relPath, finalName, err := uniqueRootUploadPath(root, relDir, name)
+	if err != nil {
+		return "", err
+	}
+	src, err := hdr.Open()
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	out, err := root.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(out, src); err != nil {
+		_ = out.Close()
+		_ = root.Remove(relPath)
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		_ = root.Remove(relPath)
+		return "", err
+	}
+	return finalName, nil
+}
+
+func uniqueRootUploadPath(root *os.Root, relDir, name string) (relPath, finalName string, err error) {
+	if ok, err := rootUploadPathFree(root, filepath.Join(relDir, name)); err != nil {
+		return "", "", err
+	} else if ok {
+		return filepath.Join(relDir, name), name, nil
+	}
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 1; i <= maxUploadNameTries; i++ {
+		candName := fmt.Sprintf("%s-%d%s", stem, i, ext)
+		candRel := filepath.Join(relDir, candName)
+		ok, err := rootUploadPathFree(root, candRel)
+		if err != nil {
+			return "", "", err
+		}
+		if ok {
+			return candRel, candName, nil
+		}
+	}
+	return "", "", fmt.Errorf("no free name for upload %q", name)
+}
+
+func rootUploadPathFree(root *os.Root, relPath string) (bool, error) {
+	_, err := root.Lstat(relPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
 }

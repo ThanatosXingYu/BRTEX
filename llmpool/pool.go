@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"log"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
@@ -106,18 +106,18 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 			}
 			lastErr = failed
 			if tripped, msg := p.health.RecordCall(ctx, m.ID, true, false, failed); tripped {
-				log.Printf("[llmpool] profile %q(%s) breaker tripped: %s", m.Name, m.Model, msg)
+				slog.Warn("[llmpool] profile breaker tripped", "profile", m.Name, "model", m.Model, "reason", msg)
 			}
 			if i+1 < len(order) {
 				n := order[i+1]
-				log.Printf("[llmpool] LLM failover: %q(%s) → %q(%s), reason: %s",
-					m.Name, m.Model, n.Name, n.Model, trimErr(failed))
+				slog.Warn("[llmpool] LLM failover", "from_profile", m.Name, "from_model", m.Model,
+					"to_profile", n.Name, "to_model", n.Model, "reason", trimErr(failed))
 			}
 		}
 		if lastErr == nil {
 			lastErr = ErrExhausted
 		}
-		log.Printf("[llmpool] failover chain exhausted (all %d profiles failed), last error: %s", len(order), trimErr(lastErr))
+		slog.Error("[llmpool] failover chain exhausted, all profiles failed", "profiles", len(order), "last_err", trimErr(lastErr))
 		yield(llm.StreamEvent{}, fmt.Errorf("%w: %v", ErrExhausted, lastErr))
 	}
 }
@@ -145,18 +145,18 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 		}
 		lastErr = err
 		if tripped, msg := p.health.RecordCall(ctx, m.ID, false, false, err); tripped {
-			log.Printf("[llmpool] profile %q(%s) breaker tripped: %s", m.Name, m.Model, msg)
+			slog.Warn("[llmpool] profile breaker tripped", "profile", m.Name, "model", m.Model, "reason", msg)
 		}
 		if i+1 < len(order) {
 			n := order[i+1]
-			log.Printf("[llmpool] LLM failover: %q(%s) → %q(%s), reason: %s",
-				m.Name, m.Model, n.Name, n.Model, trimErr(err))
+			slog.Warn("[llmpool] LLM failover", "from_profile", m.Name, "from_model", m.Model,
+				"to_profile", n.Name, "to_model", n.Model, "reason", trimErr(err))
 		}
 	}
 	if lastErr == nil {
 		lastErr = ErrExhausted
 	}
-	log.Printf("[llmpool] failover chain exhausted (all %d profiles failed), last error: %s", len(order), trimErr(lastErr))
+	slog.Error("[llmpool] failover chain exhausted, all profiles failed", "profiles", len(order), "last_err", trimErr(lastErr))
 	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w: %v", ErrExhausted, lastErr)
 }
 
@@ -226,8 +226,10 @@ func statusOf(err error) int {
 //
 // Never fails over on context cancellation — that's the user stopping a task or a
 // task-level timeout, and burning a backup key on it would both waste credit and
-// pollute the run's termination diagnosis. Never on 400 either: a malformed or
-// over-long request fails identically everywhere.
+// pollute the run's termination diagnosis. A 400 fails over only when it is a
+// provider content/safety refusal (isContentPolicyRefusal): a different model may
+// accept the same request. A malformed or over-long 400 fails identically
+// everywhere and is not retried.
 func shouldFailover(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -239,11 +241,42 @@ func shouldFailover(ctx context.Context, err error) bool {
 	case code == 0:
 		return true // no status → transport-level failure (reset / DNS / timeout)
 	case code == 400:
-		return false // bad or over-long request: identical everywhere
+		// A provider content/safety refusal (e.g. OpenAI cyber_policy) is NOT
+		// "identical everywhere": a non-refusing fallback model may well accept
+		// the same request, so fail over to it. A malformed/over-long 400 still
+		// fails identically everywhere and does not.
+		return isContentPolicyRefusal(err)
 	case code == 401, code == 402, code == 403, code == 404, code == 408, code == 429:
 		return true
 	case code >= 500:
 		return true
+	}
+	return false
+}
+
+// isContentPolicyRefusal reports whether a 400 is a provider content/safety
+// refusal (which a different model may not share) rather than a malformed
+// request. Such a refusal is worth failing over to a non-refusing fallback.
+//
+// It matches the specific error codes providers return when they decline a
+// prompt on content/safety grounds, not loose words. In particular it does NOT
+// match request-shape 400s that merely contain the word "safety" — OpenAI's
+// safety_identifier parameter or Gemini's safety_settings — which fail
+// identically everywhere and must not trigger failover.
+func isContentPolicyRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, code := range []string{
+		"cyber_policy",             // OpenAI offensive-security refusal
+		"content_policy_violation", // OpenAI moderation refusal
+		"invalid_prompt",           // OpenAI flagged-prompt refusal
+		"content_filter",           // Azure OpenAI content filter (ResponsibleAIPolicyViolation)
+	} {
+		if strings.Contains(s, code) {
+			return true
+		}
 	}
 	return false
 }
@@ -275,6 +308,11 @@ func trimErr(err error) string {
 // estimateTokens roughly sizes a request so members whose context window clearly
 // can't hold it are skipped. Deliberately crude (~3.5 chars/token) and biased to
 // over-estimate slightly; it only needs to tell "fits" from "nowhere near".
+//
+// The response budget counts as part of the request: a provider rejects a call
+// whose prompt plus max_tokens exceeds the window, and shouldFailover never
+// retries a 400, so a member that can hold only the prompt is a member that
+// fails the whole call.
 func estimateTokens(req llm.CompletionRequest) int {
 	n := 0
 	for _, s := range req.System {
@@ -287,6 +325,9 @@ func estimateTokens(req llm.CompletionRequest) int {
 		// InputSchema is a decoded map, so its serialized size isn't available
 		// cheaply — charge a flat ~120 chars per top-level property instead.
 		n += len(t.Name) + len(t.Description) + len(t.InputSchema)*120
+	}
+	if req.MaxTokens > 0 {
+		n += req.MaxTokens * 7 / 2 // max_tokens is in tokens; n accumulates chars
 	}
 	return n * 2 / 7 // ≈ len/3.5
 }

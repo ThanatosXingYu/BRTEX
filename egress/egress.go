@@ -13,10 +13,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"sort"
@@ -28,6 +29,7 @@ import (
 	"unicode"
 
 	"github.com/Autumn-27/artex/intercept"
+	"golang.org/x/net/idna"
 )
 
 // Profile is one noise level. The zero Profile is off. Later levers (scanner
@@ -68,7 +70,7 @@ func ProfileByName(name string) (p Profile, ok bool) {
 		return Profile{Name: "off"}, false
 	}
 	if ua := strings.TrimSpace(os.Getenv("ARTEX_TARGET_USER_AGENT")); strings.ContainsFunc(ua, unicode.IsControl) {
-		log.Printf("[egress] ARTEX_TARGET_USER_AGENT contains a control character; ignored")
+		slog.Warn("[egress] ARTEX_TARGET_USER_AGENT contains a control character, ignored")
 	} else {
 		p.UserAgent = ua
 	}
@@ -81,7 +83,7 @@ func ProfileFromEnv() Profile {
 	name := strings.TrimSpace(os.Getenv("ARTEX_NOISE_PROFILE"))
 	p, ok := ProfileByName(name)
 	if !ok && name != "" {
-		log.Printf("[egress] ARTEX_NOISE_PROFILE=%q is not off, quiet, balanced or aggressive; using off", name)
+		slog.Warn("[egress] unknown noise profile, using off", "ARTEX_NOISE_PROFILE", name)
 	}
 	return p
 }
@@ -105,7 +107,7 @@ func Current() *Governor {
 	initCurrent.Do(func() {
 		g := New(ProfileFromEnv())
 		if current.CompareAndSwap(nil, g) {
-			log.Printf("[egress] noise profile: %s", g.p.Name)
+			slog.Info("[egress] noise profile active", "profile", g.p.Name)
 		}
 		startReporter()
 	})
@@ -120,7 +122,7 @@ func CurrentProfile() Profile { return Current().p }
 func SetProfile(p Profile) *Governor {
 	g := New(p)
 	current.Store(g)
-	log.Printf("[egress] noise profile: %s", g.p.Name)
+	slog.Info("[egress] noise profile active", "profile", g.p.Name)
 	startReporter()
 	return g
 }
@@ -135,7 +137,7 @@ func startReporter() {
 			defer t.Stop()
 			for range t.C {
 				for _, l := range Current().report() {
-					log.Print(l)
+					slog.Info(l)
 				}
 			}
 		}()
@@ -177,10 +179,23 @@ func (g *Governor) off() bool { return g.p.RPS <= 0 }
 // Profile is the profile g was built for.
 func (g *Governor) Profile() Profile { return g.p }
 
-// HostKey is the lowercased host, with the port when it is not the default.
+// HostKey groups equivalent DNS names and IP literals into one pacing bucket.
+// It does not resolve DNS: distinct virtual hosts keep independent budgets.
 func HostKey(u *url.URL) string {
-	h, p := strings.ToLower(u.Hostname()), u.Port()
-	if p == "" || (u.Scheme == "http" && p == "80") || (u.Scheme == "https" && p == "443") {
+	h, p := u.Hostname(), u.Port()
+	if addr, err := netip.ParseAddr(h); err == nil {
+		h = addr.Unmap().String() // preserve a scoped IPv6 address's zone
+	} else {
+		h = strings.TrimSuffix(strings.ToLower(h), ".")
+		if ascii, err := idna.Lookup.ToASCII(h); err == nil {
+			h = strings.TrimSuffix(ascii, ".")
+		}
+	}
+	if port, err := strconv.ParseUint(p, 10, 16); err == nil {
+		p = strconv.FormatUint(port, 10)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if p == "" || (scheme == "http" && p == "80") || (scheme == "https" && p == "443") {
 		return h
 	}
 	return net.JoinHostPort(h, p)
@@ -251,10 +266,7 @@ func (g *Governor) reserve(h *hostState) time.Duration {
 func (g *Governor) backoff(h http.Header, attempt int) (d time.Duration, ok bool) {
 	v := strings.TrimSpace(h.Get("Retry-After"))
 	if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
-		maxSec := int64(g.p.MaxDelay / time.Second)
-		if maxSec < 0 {
-			maxSec = 0
-		}
+		maxSec := max(int64(g.p.MaxDelay/time.Second), 0)
 		if n > maxSec {
 			return 0, false
 		}
@@ -510,8 +522,9 @@ type stored struct {
 
 // send makes one request within the host's limits. A 429/503 pauses the host
 // and, for a bodiless GET/HEAD/OPTIONS, is retried up to MaxRetries times; a
-// request that may change state is never retried. The slots are held until
-// the response body is closed.
+// request that may change state is never retried. JS bot checkpoints on
+// 403/429/503 instead close the body and return a BotCheckpoint error before
+// backoff. The slots are held until the response body is closed.
 func (t *transport) send(req *http.Request) (*http.Response, error) {
 	host := HostKey(req.URL)
 	for attempt := 0; ; attempt++ {
@@ -525,6 +538,10 @@ func (t *transport) send(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		resp.Body = &releaseBody{resp.Body, release}
+		if checkpoint, ok := detectResponseBotCheckpoint(resp); ok {
+			resp.Body.Close()
+			return nil, checkpoint
+		}
 		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
 			return resp, nil
 		}

@@ -3,10 +3,12 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"strconv"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmpolicy"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -64,6 +66,30 @@ type TaskDTO struct {
 	CoverageEnabled    bool               `json:"coverage_enabled"` // asset coverage feature switch (fixed at creation)
 	PlanQuietMode      bool               `json:"plan_quiet_mode"`  // planner quiet-mode switch (#86), editable mid-run
 	TargetGate         bool               `json:"target_gate"`      // approval gate for asset targets, opt-in, editable mid-run
+	// Planner recovery state; task detail only, absent without a planner_progress row.
+	Planning *PlanningDTO `json:"planning,omitempty"`
+}
+
+// PlanningDTO is a task's planner_progress row: state, why, the consecutive
+// failures on unchanged input, and when planning is next checked (null when
+// it waits for new input or a Resume).
+type PlanningDTO struct {
+	State       string  `json:"state"`
+	Reason      string  `json:"reason"`
+	Failures    int     `json:"failures"`
+	NextCheckAt *string `json:"next_check_at"`
+}
+
+func planningDTO(p db.PlanningProgress) *PlanningDTO {
+	if p.State == "" {
+		return nil
+	}
+	out := &PlanningDTO{State: p.State, Reason: p.Reason, Failures: p.Failures}
+	if p.NextCheck != nil {
+		next := rfc3339(*p.NextCheck)
+		out.NextCheckAt = &next
+	}
+	return out
 }
 
 // FindingSeverityDTO is the per-severity finding count shown in the task list (critical/high/medium/low).
@@ -372,7 +398,7 @@ func assetLabel(a *db.Asset) string {
 		return a.Domain
 	case a.IP != "":
 		if a.Port != nil && *a.Port > 0 {
-			return fmt.Sprintf("%s:%d", a.IP, *a.Port)
+			return net.JoinHostPort(a.IP, strconv.Itoa(*a.Port))
 		}
 		return a.IP
 	case a.AppName != "":
@@ -614,6 +640,7 @@ func agentDTOs(in []*db.Agent) []AgentDTO {
 // ---- LLMProfile (frontend "LLMProfile") — string id ----
 
 type LLMProfileDTO struct {
+	llmpolicy.Options
 	ID              string  `json:"id"`
 	Name            string  `json:"name"`
 	Format          string  `json:"format"`
@@ -644,11 +671,17 @@ type LLMProfileDTO struct {
 	SessionHeaderKey string `json:"session_header_key"`
 	// Custom User-Agent: when non-empty, every outbound LLM request overrides its
 	// User-Agent header with this value. '' = do not override (keep the default UA).
-	UserAgent string `json:"user_agent"`
+	UserAgent        string `json:"user_agent"`
+	CustomHeadersSet bool   `json:"custom_headers_set"`
 	// This profile's retry overrides (connect / empty response / same-provider safe
 	// window). Per item attempts: 0=inherit the global policy | -1=disable that retry
 	// layer | >0=count; interval_ms: 0=default exponential backoff | >0=use that fixed millisecond interval. All zero = fully follow the global policy, i.e. the historical behavior.
 	Retry db.RetryOverride `json:"retry"`
+	// Cost ledger prices, EUR per 1M tokens; 0 = unset.
+	PriceInputPerM      float64 `json:"price_input_per_m"`
+	PriceOutputPerM     float64 `json:"price_output_per_m"`
+	PriceCacheReadPerM  float64 `json:"price_cache_read_per_m"`
+	PriceCacheWritePerM float64 `json:"price_cache_write_per_m"`
 }
 
 func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
@@ -674,7 +707,14 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		MaxTokensField:   p.MaxTokensField,
 		SessionHeaderKey: p.SessionHeaderKey,
 		UserAgent:        p.UserAgent,
+		CustomHeadersSet: p.CustomHeaders != "",
+		Options:          p.Options,
 		Retry:            p.Retry,
+
+		PriceInputPerM:      p.PriceInputPerM,
+		PriceOutputPerM:     p.PriceOutputPerM,
+		PriceCacheReadPerM:  p.PriceCacheReadPerM,
+		PriceCacheWritePerM: p.PriceCacheWritePerM,
 	}
 }
 

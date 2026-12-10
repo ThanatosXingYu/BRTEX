@@ -1,34 +1,22 @@
 "use client";
 
 import * as React from "react";
+
 import type { Graph as G6Graph } from "@antv/g6";
-import {
-  AppWindow,
-  Building2,
-  Globe,
-  Link2,
-  type LucideIcon,
-  Radio,
-  RefreshCw,
-  Server,
-  Waypoints,
-} from "lucide-react";
+import { AppWindow, Building2, Globe, Link2, type LucideIcon, Radio, RefreshCw, Server, Waypoints } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { statusMeta } from "@/lib/status";
 import type { CoverageAssetRef, CoverageAssetRefs, CoverageGraphEdge, CoverageGraphNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { coverageGraphReducer, initCoverageGraphState } from "../_state/coverage-graph.reducer";
 
 // Default number of children shown per kind under each parent; the rest fold away, and "Show more" pulls in this many each time.
 const FOLD_LIMIT = 20;
@@ -201,7 +189,10 @@ function graphLabel(n: CoverageGraphNode): string {
     if (n.port) parts.push(`:${n.port}`);
     if (n.page_title) parts.push(n.page_title);
     if (n.status_code) parts.push(String(n.status_code));
-    return parts.length ? parts.join(" · ") : n.domain || n.ip || n.label;
+    if (parts.length > 0) return parts.join(" · ");
+    if (n.domain) return n.domain;
+    if (n.ip) return n.ip;
+    return n.label;
   }
   if (n.kind === "endpoint" && n.url) {
     try {
@@ -337,7 +328,9 @@ function AssetSheet({
           <>
             <SheetHeader className="border-b p-4">
               <div className="flex items-center gap-2.5 pr-8">
-                <span className={cn("flex size-8 shrink-0 items-center justify-center rounded-lg shadow-sm", meta.iconBg)}>
+                <span
+                  className={cn("flex size-8 shrink-0 items-center justify-center rounded-lg shadow-sm", meta.iconBg)}
+                >
                   <Icon className="size-4 text-white" />
                 </span>
                 <div className="min-w-0">
@@ -465,14 +458,9 @@ function FoldSheet({
 
 // ---------------------------------------------------------------------------
 function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; coverageEnabled?: boolean }) {
-  const [data, setData] = React.useState<{
-    nodes: CoverageGraphNode[];
-    edges: CoverageGraphEdge[];
-  } | null>(null);
-  const [expanded, setExpanded] = React.useState<Map<string, number>>(new Map());
-  const [selectedAsset, setSelectedAsset] = React.useState<CoverageGraphNode | null>(null);
-  const [selectedFoldId, setSelectedFoldId] = React.useState<string | null>(null);
-  const [loading, setLoading] = React.useState(true);
+  const [state, dispatch] = React.useReducer(coverageGraphReducer, undefined, initCoverageGraphState);
+  const { data, expanded, loading } = state;
+  const { asset: selectedAsset, foldId: selectedFoldId } = state.selection;
 
   const containerRef = React.useRef<HTMLDivElement>(null);
   const graphRef = React.useRef<G6Graph | null>(null);
@@ -484,19 +472,19 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   });
 
   const fetchGraph = React.useCallback(() => {
-    setLoading(true);
+    dispatch({ type: "fetchStarted" });
     api
       .taskCoverageGraph(taskId)
       .then((g) => {
         // Asset coverage disabled (B1): the graph still renders (in-scope assets/company links remain visible), but
         // tested state is flattened away — no test progress and no tested highlight.
         const nodes = coverageEnabled ? (g.nodes ?? []) : (g.nodes ?? []).map((n) => ({ ...n, tested: false }));
-        setData({ nodes, edges: g.edges ?? [] });
+        dispatch({ type: "fetched", data: { nodes, edges: g.edges ?? [] } });
       })
       .catch(() => {
         /* keep the previous data */
       })
-      .finally(() => setLoading(false));
+      .finally(() => dispatch({ type: "fetchFinished" }));
   }, [taskId, coverageEnabled]);
 
   React.useEffect(() => {
@@ -514,7 +502,10 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   // Structure signature: rebuild the graph and re-run layout only when the visible node/edge set changes, to avoid needless jitter.
   const sig = React.useMemo(
     () =>
-      `${renderNodes.map((n) => `${n.key}:${n.fold ? "f" : n.node.tested ? "t" : "u"}`).sort().join(",")}|${renderEdges.length}`,
+      `${renderNodes
+        .map((n) => `${n.key}:${n.fold ? "f" : n.node.tested ? "t" : "u"}`)
+        .sort()
+        .join(",")}|${renderEdges.length}`,
     [renderNodes, renderEdges],
   );
 
@@ -598,8 +589,8 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
         if (!id) return;
         const rn = renderMapRef.current.get(id);
         if (!rn) return;
-        if (rn.fold) setSelectedFoldId(rn.key);
-        else setSelectedAsset(rn.node);
+        if (rn.fold) dispatch({ type: "foldSelected", foldId: rn.key });
+        else dispatch({ type: "assetSelected", asset: rn.node });
       });
       graphRef.current = graph;
       applyData();
@@ -624,11 +615,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   }, [sig, applyData]);
 
   const showMore = React.useCallback((groupId: string) => {
-    setExpanded((prev) => {
-      const m = new Map(prev);
-      m.set(groupId, (m.get(groupId) ?? FOLD_LIMIT) + FOLD_STEP);
-      return m;
-    });
+    dispatch({ type: "foldExpanded", groupId, defaultShown: FOLD_LIMIT, step: FOLD_STEP });
   }, []);
 
   const selectedFold =
@@ -636,7 +623,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
       ? ((renderNodes.find((n) => n.fold && n.key === selectedFoldId) as FoldNode | undefined) ?? null)
       : null;
   React.useEffect(() => {
-    if (selectedFoldId != null && !selectedFold) setSelectedFoldId(null);
+    if (selectedFoldId != null && !selectedFold) dispatch({ type: "foldSelected", foldId: null });
   }, [selectedFoldId, selectedFold]);
 
   const total = data?.nodes.length ?? 0;
@@ -701,19 +688,22 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
           </span>
         </div>
         <p className="text-muted-foreground/80 border-border/60 border-t pt-2 leading-relaxed">
-          {t('Force-directed layout; drag nodes and scroll to zoom. The gray "⋯" is a fold node — click it to expand more.')}
+          {t(
+            'Force-directed layout; drag nodes and scroll to zoom. The gray "⋯" is a fold node — click it to expand more.',
+          )}
         </p>
       </div>
 
-      <AssetSheet node={selectedAsset} taskId={taskId} onOpenChange={(o) => !o && setSelectedAsset(null)} />
+      <AssetSheet
+        node={selectedAsset}
+        taskId={taskId}
+        onOpenChange={(o) => !o && dispatch({ type: "assetSelected", asset: null })}
+      />
       <FoldSheet
         fold={selectedFold}
-        onOpenChange={(o) => !o && setSelectedFoldId(null)}
+        onOpenChange={(o) => !o && dispatch({ type: "foldSelected", foldId: null })}
         onShowMore={showMore}
-        onPick={(n) => {
-          setSelectedFoldId(null);
-          setSelectedAsset(n);
-        }}
+        onPick={(n) => dispatch({ type: "foldItemPicked", asset: n })}
       />
     </div>
   );

@@ -122,6 +122,9 @@ CREATE TABLE IF NOT EXISTS company_scope (
     value      TEXT,
     raw        TEXT NOT NULL,
     reason     TEXT,
+    -- true only for operator-entered rules; only those reach task_scope_egress
+    -- (migration 0025 adds it on existing installations).
+    approved_by_operator BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_sv2_domain UNIQUE (company_id, domain),
     CONSTRAINT uq_sv2_net    UNIQUE (company_id, net),
@@ -370,7 +373,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id               BIGSERIAL PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE,
-    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','ollama')),
+    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway')),
     base_url         TEXT,
     proxy            TEXT,
     model            TEXT NOT NULL,
@@ -405,6 +408,7 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     session_header_key TEXT NOT NULL DEFAULT '',
     -- Custom User-Agent: when non-empty, every outbound LLM request overrides the User-Agent header with this value. ''=do not override (keep the default UA).
     user_agent       TEXT NOT NULL DEFAULT '',
+    custom_headers   TEXT NOT NULL DEFAULT '',
     -- Retry overrides: attempts 0=use global default / -1=disable / >0=use this value; interval 0=use default exponential backoff / >0=fixed milliseconds.
     -- The three groups correspond to connect retry, empty-response retry, and same-provider safe-window retry; see the ALTER comment below.
     retry_connect_attempts    INTEGER NOT NULL DEFAULT 0,
@@ -427,10 +431,10 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS pool_exclude BOOLEAN NOT NULL 
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS streaming    BOOLEAN NOT NULL DEFAULT true;
 -- Relax the format constraint to allow openai-responses (OpenAI Responses API) and
 -- ollama (local Ollama server, keyless OpenAI-compatible endpoint); backfills old databases.
--- Runs at every startup, idempotent: drop the old CHECK first, then create the new four-value CHECK.
+-- Runs at every startup, idempotent: drop the old CHECK first, then create the current format CHECK.
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_format_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_format_check
-    CHECK (format IN ('openai','anthropic','openai-responses','ollama'));
+    CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway'));
 
 -- Output cap and its field name; backfills old databases. Defaults 0 / '' = send no cap and keep the max_tokens field name;
 -- old configs behave exactly as before.
@@ -447,6 +451,22 @@ ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_check
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NULL DEFAULT '';
 -- Custom User-Agent; backfills old databases. Default '' = do not override (keep the default UA); old configs behave unchanged.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS user_agent TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS custom_headers TEXT NOT NULL DEFAULT '';
+
+-- NULL marks only the first migration: preserve explicit modes on later startups.
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_mode TEXT
+    CHECK (session_header_mode IN ('auto','custom','off'));
+UPDATE llm_profiles SET session_header_mode=CASE WHEN btrim(session_header_key)='' THEN 'off' ELSE 'custom' END
+    WHERE session_header_mode IS NULL;
+ALTER TABLE llm_profiles ALTER COLUMN session_header_mode SET DEFAULT 'off';
+ALTER TABLE llm_profiles ALTER COLUMN session_header_mode SET NOT NULL;
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_recovery_mode TEXT NOT NULL DEFAULT 'off'
+    CHECK (session_recovery_mode IN ('auto','off'));
+ALTER TABLE llm_profiles ALTER COLUMN session_recovery_mode SET DEFAULT 'off';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS prompt_cache_key_mode TEXT NOT NULL DEFAULT 'off'
+    CHECK (prompt_cache_key_mode IN ('auto','session','off'));
+ALTER TABLE llm_profiles ALTER COLUMN prompt_cache_key_mode SET DEFAULT 'off';
+
 
 -- Per-profile retry overrides (see the LLM retry design doc). Each of the three groups is a pair of
 -- "attempts + fixed interval" with unified semantics: attempts 0=use the global default, -1=disable this layer's
@@ -560,6 +580,7 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NU
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_quiet_mode BOOLEAN NOT NULL DEFAULT true;
 -- Approval gate for asset targets, opt-in per task; backfills old databases. false (default) = no gate, behaviour unchanged.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_gate BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_gate_opt_out BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS llm_rotate BOOLEAN NOT NULL DEFAULT false;
 -- Concurrency-limit hold state; backfills old databases. true=queued due to the concurrency limit, auto-starts when a slot frees up.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;
@@ -775,6 +796,7 @@ CREATE TABLE IF NOT EXISTS task_scope (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS expanded BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS approved_by_operator BOOLEAN NOT NULL DEFAULT FALSE;
 -- Old database upgrade: expand task scope to match the company scope's single-textbox recognition capability.
 ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS value TEXT;
 ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_kind_check;
@@ -787,6 +809,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
 CREATE INDEX IF NOT EXISTS idx_ts_domain  ON task_scope(domain) WHERE kind IN ('root_domain','subdomain');
 CREATE INDEX IF NOT EXISTS idx_ts_net     ON task_scope USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 CREATE INDEX IF NOT EXISTS idx_ts_company ON task_scope(company_id) WHERE kind = 'company';
+
+-- Egress materialized from an operator-approved company grant. The sandbox
+-- proxy reads this table, not live company inventory, so writes the planner can
+-- make later (add_company_scope, attributed assets) cannot widen an approval.
+CREATE TABLE IF NOT EXISTS task_scope_egress (
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL CHECK (kind IN ('domain','cidr')),
+    value      TEXT NOT NULL,
+    company_id BIGINT REFERENCES companies(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, kind, value)
+);
+CREATE INDEX IF NOT EXISTS idx_task_scope_egress_company ON task_scope_egress(company_id);
 
 -- =====================================================================
 -- E. Agents / prompt templates / variable catalog
@@ -1354,8 +1389,9 @@ ALTER TABLE side_question_requests ADD COLUMN IF NOT EXISTS context_info JSONB N
 -- Independent from §K command interception (intercept_rules): intercept_rules matches tool names/input text,
 -- while this table matches "target assets" — exact/fuzzy domains, IPs, URLs, and CIDR ranges.
 -- Rules only; the concrete match/intercept logic is implemented elsewhere.
--- Seven kinds:
+-- Eight kinds:
 --   exact_domain / exact_ip / exact_url  —— exact match
+--   domain_suffix                        —— a domain and its subdomains (label boundary)
 --   fuzzy_domain / fuzzy_ip / fuzzy_url  —— fuzzy match
 --   cidr                                 —— CIDR range
 -- =====================================================================
@@ -1363,7 +1399,7 @@ CREATE TABLE IF NOT EXISTS asset_intercept_rules (
     id          BIGSERIAL PRIMARY KEY,
     enabled     BOOLEAN NOT NULL DEFAULT true,
     kind        TEXT NOT NULL CHECK (kind IN (
-                    'exact_domain', 'exact_ip', 'exact_url',
+                    'exact_domain', 'exact_ip', 'exact_url', 'domain_suffix',
                     'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
                     'cidr')),
     pattern     TEXT NOT NULL,
@@ -1392,7 +1428,7 @@ CREATE TABLE IF NOT EXISTS task_intercept_rules (
     enabled     BOOLEAN NOT NULL DEFAULT true,
     action      TEXT NOT NULL DEFAULT 'block' CHECK (action IN ('block','allow')),
     kind        TEXT NOT NULL CHECK (kind IN (
-                    'exact_domain', 'exact_ip', 'exact_url',
+                    'exact_domain', 'exact_ip', 'exact_url', 'domain_suffix',
                     'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
                     'cidr')),
     pattern     TEXT NOT NULL,

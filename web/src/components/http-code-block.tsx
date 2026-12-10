@@ -6,25 +6,19 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { cn, copyText } from "@/lib/utils";
 import { t } from "@/i18n";
-
-export function statusTone(status: number) {
-  if (status >= 500) return "text-red-500";
-  if (status >= 400) return "text-amber-500";
-  if (status >= 300) return "text-blue-500";
-  if (status >= 200) return "text-emerald-500";
-  return "text-muted-foreground";
-}
+import { httpStatusTone } from "@/lib/status";
+import { cn, copyText } from "@/lib/utils";
 
 function StartLine({ line }: { line: string }) {
-  const response = /^(HTTP\/\S+)(\s+)(\d{3})(.*)$/.exec(line);
+  // Recorded response heads are "HTTP <status>" without a version (traffic.go).
+  const response = /^(HTTP(?:\/\S+)?)(\s+)(\d{3})(.*)$/.exec(line);
   if (response) {
     return (
       <>
         <span className="text-muted-foreground">{response[1]}</span>
         {response[2]}
-        <span className={statusTone(Number(response[3]))}>{response[3]}</span>
+        <span className={httpStatusTone(Number(response[3]))}>{response[3]}</span>
         {response[4]}
       </>
     );
@@ -58,7 +52,7 @@ function HeaderLine({ line }: { line: string }) {
   );
 }
 
-function JsonBody({ body }: { body: string }) {
+export function JsonBody({ body }: { body: string }) {
   const parts: React.ReactNode[] = [];
   const tokens = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
   let cursor = 0;
@@ -79,7 +73,7 @@ function JsonBody({ body }: { body: string }) {
   return parts;
 }
 
-function MarkupBody({ body }: { body: string }) {
+export function MarkupBody({ body }: { body: string }) {
   const parts: React.ReactNode[] = [];
   const tags = /<\/?[A-Za-z][^>]*>|<!--[\s\S]*?-->/g;
   let cursor = 0;

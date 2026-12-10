@@ -1,10 +1,11 @@
 "use client";
 
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import { ArrowUpIcon, MessageCircleQuestionIcon, SquareIcon, Trash2Icon, XIcon } from "lucide-react";
 
 import { Markdown } from "@/components/markdown";
+import { ScrollToBottomButton, useStickyBottomScroll } from "@/components/scroll-to-bottom-button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -60,12 +61,21 @@ function SidePanel({
   const inlineComposer = composerLayout === "inline";
   const [confirm, setConfirm] = useState(false);
   const viewport = useRef<HTMLDivElement>(null);
-  const pinned = useRef(true);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const getViewport = useCallback(() => viewport.current, []);
+  const { showScrollToBottom, scrollToBottom, resetToBottom, syncBottom } = useStickyBottomScroll({
+    getViewport,
+    contentRef,
+    threshold: 80,
+  });
   const tail = side.items.at(-1);
+  useLayoutEffect(() => {
+    resetToBottom();
+  }, [resetToBottom]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: New cumulative text scrolls only readers who remain at the bottom.
-  useEffect(() => {
-    if (pinned.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
-  }, [tail?.answer, tail?.id]);
+  useLayoutEffect(() => {
+    syncBottom();
+  }, [tail?.answer, tail?.id, side.items.length, side.loading, syncBottom]);
   const status = {
     running: t("Answering"),
     completed: t("Completed"),
@@ -91,7 +101,12 @@ function SidePanel({
         >
           <Trash2Icon />
         </Button>
-        <Button variant="ghost" size="icon-sm" onClick={() => side.setOpen(false)} aria-label={t("Close side-question panel")}>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={() => side.setOpen(false)}
+          aria-label={t("Close side-question panel")}
+        >
           <XIcon />
         </Button>
       </div>
@@ -99,66 +114,68 @@ function SidePanel({
         {side.snapshot ? (
           <>
             <p>{side.snapshot.model.model}</p>
-            <p>{t("Context updated {time}", { time: new Date(side.snapshot.captured_at).toLocaleString(intlLocale) })}</p>
+            <p>
+              {t("Context updated {time}", { time: new Date(side.snapshot.captured_at).toLocaleString(intlLocale) })}
+            </p>
           </>
         ) : (
           t("Ask anytime after the main agent's first run")
         )}
       </div>
-      <div
-        ref={viewport}
-        onScroll={(event) => {
-          const el = event.currentTarget;
-          pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-        }}
-        className="min-h-0 flex-1 overflow-y-auto p-3"
-      >
-        {side.nextCursor > 0 && (
-          <Button variant="ghost" size="sm" onClick={() => void side.load(side.nextCursor)}>
-            {t("Load earlier side Q&A")}
-          </Button>
-        )}
-        {side.loading && <Skeleton className="h-16 w-full" />}
-        {!side.loading && side.items.length === 0 && (
-          <Empty>
-            <EmptyHeader>
-              <EmptyTitle>{t("Ask a question anytime")}</EmptyTitle>
-              <EmptyDescription>{t("Answered from the current agent's context while the main task keeps running.")}</EmptyDescription>
-            </EmptyHeader>
-          </Empty>
-        )}
-        <div className="flex flex-col gap-5">
-          {side.items.map((item) => (
-            <article key={item.id} className="flex min-w-0 flex-col gap-2">
-              <div className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-sm">{item.question}</div>
-              <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
-                <Badge variant="secondary">{status[item.status]}</Badge>
-                <span className="truncate">{item.model.model}</span>
-                <time dateTime={item.snapshot_at} title={new Date(item.snapshot_at).toLocaleString(intlLocale)}>
-                  {t("Context {time}", { time: new Date(item.snapshot_at).toLocaleTimeString(intlLocale) })}
-                </time>
-              </div>
-              {item.context?.estimated_input_tokens != null && (
-                <p className="text-muted-foreground text-xs">
-                  {t("Last {count} Q&A exchanges verbatim", { count: item.context.recent_exchanges })}
-                  {item.context.history_summarized && ` · ${t("earlier Q&A summarized")}`}
-                  {item.context.snapshot_summarized && ` · ${t("uses the main-context digest")}`}
-                </p>
-              )}
-              {item.answer && <Markdown text={item.answer} />}
-              {!item.answer && item.status === "running" && (
-                <p role="status" className="text-muted-foreground text-sm">
-                  {preparationLabels[item.context?.phase ?? "answering"]}
-                </p>
-              )}
-              {item.error && (
-                <Alert variant="destructive">
-                  <AlertDescription>{item.error}</AlertDescription>
-                </Alert>
-              )}
-            </article>
-          ))}
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div ref={viewport} className="min-h-0 flex-1 overflow-y-auto p-3">
+          <div ref={contentRef}>
+            {side.nextCursor > 0 && (
+              <Button variant="ghost" size="sm" onClick={() => void side.load(side.nextCursor)}>
+                {t("Load earlier side Q&A")}
+              </Button>
+            )}
+            {side.loading && <Skeleton className="h-16 w-full" />}
+            {!side.loading && side.items.length === 0 && (
+              <Empty>
+                <EmptyHeader>
+                  <EmptyTitle>{t("Ask a question anytime")}</EmptyTitle>
+                  <EmptyDescription>
+                    {t("Answered from the current agent's context while the main task keeps running.")}
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            )}
+            <div className="flex flex-col gap-5">
+              {side.items.map((item) => (
+                <article key={item.id} className="flex min-w-0 flex-col gap-2">
+                  <div className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-sm">{item.question}</div>
+                  <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
+                    <Badge variant="secondary">{status[item.status]}</Badge>
+                    <span className="truncate">{item.model.model}</span>
+                    <time dateTime={item.snapshot_at} title={new Date(item.snapshot_at).toLocaleString(intlLocale)}>
+                      {t("Context {time}", { time: new Date(item.snapshot_at).toLocaleTimeString(intlLocale) })}
+                    </time>
+                  </div>
+                  {item.context?.estimated_input_tokens != null && (
+                    <p className="text-muted-foreground text-xs">
+                      {t("Last {count} Q&A exchanges verbatim", { count: item.context.recent_exchanges })}
+                      {item.context.history_summarized && ` · ${t("earlier Q&A summarized")}`}
+                      {item.context.snapshot_summarized && ` · ${t("uses the main-context digest")}`}
+                    </p>
+                  )}
+                  {item.answer && <Markdown text={item.answer} />}
+                  {!item.answer && item.status === "running" && (
+                    <p role="status" className="text-muted-foreground text-sm">
+                      {preparationLabels[item.context?.phase ?? "answering"]}
+                    </p>
+                  )}
+                  {item.error && (
+                    <Alert variant="destructive">
+                      <AlertDescription>{item.error}</AlertDescription>
+                    </Alert>
+                  )}
+                </article>
+              ))}
+            </div>
+          </div>
         </div>
+        <ScrollToBottomButton visible={showScrollToBottom} onClick={scrollToBottom} />
       </div>
       <div className="shrink-0 border-t p-3">
         {(side.error || side.snapshot?.reason) && (
@@ -184,7 +201,9 @@ function SidePanel({
             }}
           />
           <InputGroupAddon align={inlineComposer ? "inline-end" : "block-end"}>
-            {!inlineComposer && <span className="text-muted-foreground text-xs">{t("Standalone Q&A · No tool execution")}</span>}
+            {!inlineComposer && (
+              <span className="text-muted-foreground text-xs">{t("Standalone Q&A · No tool execution")}</span>
+            )}
             {side.running ? (
               <InputGroupButton
                 className="ml-auto"
@@ -211,7 +230,9 @@ function SidePanel({
         </InputGroup>
       </div>
       {inlineComposer && (
-        <div className="shrink-0 truncate px-3 pt-0.5 pb-1 text-muted-foreground text-xs">{t("Standalone Q&A · No tool execution")}</div>
+        <div className="shrink-0 truncate px-3 pt-0.5 pb-1 text-muted-foreground text-xs">
+          {t("Standalone Q&A · No tool execution")}
+        </div>
       )}
       <AlertDialog open={confirm} onOpenChange={setConfirm}>
         <AlertDialogContent>

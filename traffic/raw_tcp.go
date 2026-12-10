@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,13 +64,13 @@ func (t *Traffic) spillRawDir(data []byte, previewCap int) (preview []byte, blob
 	h := hex.EncodeToString(sum[:])
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
 	if err := os.MkdirAll(blobDir, 0o700); err != nil {
-		log.Printf("[traffic/socks5] failed to create blob directory: %v", err)
+		slog.Error("[traffic/socks5] failed to create blob directory", "err", err)
 		return append([]byte(nil), data[:previewCap]...), ""
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
 	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
 		if err := writeBlobAtomic(blobDir, blobPath, h, data); err != nil {
-			log.Printf("[traffic/socks5] failed to write blob %s: %v", h, err)
+			slog.Error("[traffic/socks5] failed to write blob", "hash", h, "err", err)
 			return append([]byte(nil), data[:previewCap]...), ""
 		}
 	}
@@ -131,10 +131,7 @@ func (t *Traffic) RecordRawTCPStream(rec RawTCPCapture, previewBytes int) (strin
 	if ended.IsZero() || ended.Before(started) {
 		ended = started
 	}
-	durMs := ended.Sub(started).Milliseconds()
-	if durMs < 0 {
-		durMs = 0
-	}
+	durMs := max(ended.Sub(started).Milliseconds(), 0)
 
 	c2sPrev, c2sBlob := t.spillRawDir(rec.C2SData, previewBytes)
 	s2cPrev, s2cBlob := t.spillRawDir(rec.S2CData, previewBytes)
@@ -243,10 +240,7 @@ func (t *Traffic) ListRawTCPStreams(f RawTCPFilter) ([]RawTCPStream, int, error)
 	if limit > 500 {
 		limit = 500
 	}
-	offset := f.Offset
-	if offset < 0 {
-		offset = 0
-	}
+	offset := max(f.Offset, 0)
 
 	qArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := t.db.Query(`

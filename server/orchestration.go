@@ -169,9 +169,32 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
 	}
-	tsx.SetNotify(t.Notify)         // generic wake-up (write ops without a dedicated callback go through it; no-op for read tools)
-	tsx.SetNotifyHint(t.NotifyHint) // add_hint → records an "orchestrator added N strategic hints: ..." entry and wakes the planner
+	tsx.SetNotify(t.Notify)                                // generic wake-up (write ops without a dedicated callback go through it; no-op for read tools)
+	tsx.SetResumeTask(func() { s.reviveTaskFromAgent(t) }) // set_goals → pulls a completed/paused task back to running (never timed-out/settling/budget-exhausted)
+	tsx.SetNotifyGoal(t.NotifyGoal)                        // set_goals → records a goal-added trigger and wakes the planner
+	tsx.SetNotifyHint(t.NotifyHint)                        // add_hint → records an "orchestrator added N strategic hints: ..." entry and wakes the planner
 	return pick(tsx).Call(ctx, inner, nil)
+}
+
+// buildDomainReg extends buildDomainReg(as) with task_id-delegating wrappers
+// for set_goals and set_constraints so task-less orchestration agents (Auto)
+// can manage goals and constraints on existing tasks via the same tool keys
+// without colliding with per-task MainAgent/Goals instances.
+func (s *Server) buildDomainReg() map[string]actool.CoreTool {
+	reg := buildDomainReg(s.m.Assets())
+	if reg == nil {
+		reg = make(map[string]actool.CoreTool)
+	}
+	ts := agent.NewToolSet(nil, "")
+	sg := ts.SetGoalsTool()
+	reg["set_goals"] = wrTool("set_goals", sg.Description(), sg.InputSchema(), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+		return s.delegateToTask(ctx, in, (*agent.ToolSet).SetGoalsTool)
+	})
+	sc := ts.SetConstraintsTool()
+	reg["set_constraints"] = wrTool("set_constraints", sc.Description(), sc.InputSchema(), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+		return s.delegateToTask(ctx, in, (*agent.ToolSet).SetConstraintsTool)
+	})
+	return reg
 }
 
 // --- tools ---
@@ -249,10 +272,11 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"goal":                   strParam("task goal (what to achieve)"),
 			"parent_ref":             strParam("optional: parent task id (for parent-child linking)"),
 			"source_task_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": fmt.Sprintf("optional: ids of source tasks to inherit read-only (at most %d). The subtask may read the assets/conclusions those tasks already explored as its starting point; unlike parent_ref's plain parent-child pointer, this is content inheritance.", db.MaxTaskSourceCount)},
+			"company_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": fmt.Sprintf("optional: ids of companies to link to this task at creation (at most %d). Populates task_scope from the linked companies and makes the task visible in company-filtered views.", db.MaxTaskCompanyCount)},
 			"llm_profile_id":         map[string]any{"type": "integer", "description": "optional: the LLM profile id this subtask's planner/worker uses (see list_llm_profiles); empty inherits the parent task, then falls back to the global active profile"},
 			"timeout_seconds":        map[string]any{"type": "integer", "description": "optional: task-level timeout (seconds). When it fires, a graceful wrap-up runs and the task enters the timeout terminal state; empty or 0 = no time limit"},
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "optional: planner heartbeat interval (seconds). When this much time has passed since the last planning round ended/the task started with no trigger in between → run one planning round (deadlock backstop + wakes the planner to supervise in-flight workers). Empty or 0 = default 600 (10min);"},
-			"seed_first_intent":      map[string]any{"type": "boolean", "description": "optional: enable for simple tasks to issue one seed intent at creation (content = description + goal) so a worker can start testing right away without waiting for the first planner round; default false (the standard plan-then-execute flow)."},
+			"seed_first_intent":      map[string]any{"type": "boolean", "description": "optional: pass true to issue one seed intent at creation (content = description + goal) so a worker starts immediately without waiting for the first planner round (Auto should pass true when dispatching a user target/objective); default false (the standard plan-then-execute flow)."},
 		}, "description", "goal"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -260,6 +284,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				Goal                 string          `json:"goal"`
 				ParentRef            string          `json:"parent_ref"`
 				SourceTaskIDs        []string        `json:"source_task_ids"`
+				CompanyIDs           []int64         `json:"company_ids"`
 				LLMProfileID         json.RawMessage `json:"llm_profile_id"`
 				TimeoutSeconds       int             `json:"timeout_seconds"`
 				PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
@@ -292,6 +317,10 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				seenSources[id] = true
 				sourceIDs = append(sourceIDs, id)
 			}
+			companyIDs, err := db.NormalizeTaskCompanyIDs(a.CompanyIDs)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("invalid linked companies: at most %d valid companies may be selected", db.MaxTaskCompanyCount)), nil
+			}
 			// LLM profile resolution: explicit id > inherit parent's pin > active(nil).
 			var pin *int64
 			if id := parseProfileID(a.LLMProfileID); id > 0 {
@@ -312,23 +341,36 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			// the block rules of the calling task. Read from the caller's scope, never
 			// from parent_ref (optional and written by the model). Pins and allow rules
 			// are never copied. Gate-off caller or no scope: created as before.
+			// The caller id is read whether or not the gate is on (#841, review
+			// 6154399166): it is the trust boundary for company-grant inheritance,
+			// and a chat session (ConversationID, no TaskID) leaves it 0 so nothing
+			// is auto-approved for the child.
 			var gate *bool
 			var blockRules []db.TaskInterceptRuleInput
-			if scope, ok := intercept.TargetScopeFromContext(ctx); ok && scope.Enabled != nil && scope.Enabled() {
-				on := true
-				gate = &on
-				if callerID, err := strconv.ParseInt(scope.TaskID, 10, 64); err == nil && callerID > 0 {
-					block, _, err := s.m.Assets().TaskInterceptRulesSplit(callerID)
-					if err != nil {
-						return actool.Errorf("read the block rules of the calling task: " + err.Error()), nil
-					}
-					for _, r := range block {
-						blockRules = append(blockRules, db.TaskInterceptRuleInput{Enabled: r.Enabled, Action: r.Action, Kind: r.Kind, Pattern: r.Pattern, Note: r.Note})
+			var callerID int64
+			if scope, ok := intercept.TargetScopeFromContext(ctx); ok {
+				if id, err := strconv.ParseInt(scope.TaskID, 10, 64); err == nil && id > 0 {
+					callerID = id
+				}
+				if scope.Enabled != nil && scope.Enabled() {
+					on := true
+					gate = &on
+					if callerID > 0 {
+						block, _, err := s.m.Assets().TaskInterceptRulesSplit(callerID)
+						if err != nil {
+							return actool.Errorf("read the block rules of the calling task: " + err.Error()), nil
+						}
+						for _, r := range block {
+							blockRules = append(blockRules, db.TaskInterceptRuleInput{Enabled: r.Enabled, Action: r.Action, Kind: r.Kind, Pattern: r.Pattern, Note: r.Note})
+						}
 					}
 				}
 			}
 			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
 				SourceTaskIDs:        sourceIDs,
+				CompanyIDs:           companyIDs,
+				CompanyScopeByAgent:  true,
+				CompanyScopeCallerID: callerID,
 				LLMProfileIDs:        llmIDs,
 				TimeoutSeconds:       a.TimeoutSeconds,
 				PlanHeartbeatSeconds: a.PlanHeartbeatSeconds,
@@ -353,7 +395,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 }
 
 func (s *Server) toolPauseTask() actool.CoreTool {
-	return wrTool("pause_task", "Pause the given task (stops its planner/worker loops).",
+	return wrTool("pause_task", "Pause the given task by stopping its active planner and worker loops while preserving all graph progress and artifacts. Reversible via operator resume or adding a new goal with set_goals.",
 		objSchema(map[string]any{"task_id": strParam("the id of the task to pause")}, "task_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -445,8 +487,10 @@ func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 
 // toolUpdateFindingReport writes/overwrites a finding's detailed Markdown report.
 // finding_id is the id report_finding returned ("finding recorded: <id>", the
-// finding node id). The write (SetFindingReportByNodeID) is keyed by node_id and
-// task-agnostic, so this host tool needs no task_id / exploration store.
+// finding node id). The write is keyed by node_id, so ownership comes from the
+// run's task (RunInfo / SourceTasks), never the arguments: only the finding's
+// own task may write it, inherited findings stay read-only, and an unknown
+// caller task fails closed.
 func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 	return wrTool("update_finding_report",
 		"Write/update the [detailed report] of a registered vulnerability (full Markdown text, replaces the old content wholesale). Pass as finding_id the id report_finding returned (the number in \"finding recorded: <id>\"). A report should cover: vulnerability overview, impact and harm, reproduction steps, evidence/PoC, and fix recommendations.",
@@ -483,6 +527,20 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 				return notFound, nil
 			}
 			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			// The write below is keyed by node id and task-agnostic; refuse it
+			// unless the finding belongs to the caller's task (the source task
+			// of this run). Inherited findings stay read-only here as in the
+			// traffic tools, and an unknown caller task fails closed.
+			finding, err := s.m.pg.GetFinding(findingID)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if finding == nil {
+				return notFound, nil
+			}
+			if err := s.findingReportWritableByCaller(ctx, finding); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
@@ -552,6 +610,7 @@ func (s *Server) seedOrchestrationTools() {
 	}
 	s.refreshBuiltinToolSchemas()
 	s.seedAutoDefaultBindings()
+	s.seedAutoGoalConstraintBindings()
 	s.seedPlannerDefaultBindings()
 	s.seedPlannerListAssetsBinding()
 	s.seedCompanyScopeRebind()
@@ -562,9 +621,10 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedAutoReportFindingBinding()
 	s.unbindGoalMetDefault()
 	s.reseedGoalsPrompt()             // goals prompt gains the "extract operation constraints" step → old DBs append a new default version (one-time)
-	s.reseedMainAgentPrompt()         // mainagent prompt gains "after goals are met, ask via add_intent whether to register a goal" (one-time)
+	s.reseedMainAgentPrompt()         // mainagent prompt updated to orchestration-only (no shell/file/HTTP tools) → old DBs append a new default version (one-time)
+	s.reseedAutoPrompt()              // auto prompt hardened with explicit spawn_task(seed_first_intent=true) dispatch rules (one-time)
 	s.reseedPlannerPrompt()           // planner prompt: rewrites the "zero intents" justification rules + adds quantitative acceptance checks (one-time)
-	s.reseedWorkerPrompt()            // worker prompt: adds the evidence bar for negative conclusions (one-time)
+	s.reseedWorkerPrompt()            // worker prompt: evidence quotes output lines only, the command goes in detail (one-time)
 	s.seedReporterAgent()             // seeds the "report writer" agent + tool bindings + finding trigger (one-time)
 	s.upgradeReporterTriggerMessage() // backfill migration for old DBs: makes the reporter send evidence_version back (one-time)
 	s.seedFindingTrafficTools()       // adds optional evidence params and read-only evidence tools, preserving user config
@@ -573,7 +633,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingEvidenceSchema()     // optional counterevidence / confidence_rationale on report_finding, added once per DB
 	s.seedFactInputSchema()           // restore record_fact single/batch contracts
 	s.seedFactSourceSchema()          // source enum on record_fact, added once per DB
-	s.refreshRecordFactContract()     // record_fact publishes the facts-only contract (one-time)
+	s.refreshRecordFactContract()     // record_fact publishes the current contract texts (one-time per flag)
 	s.seedTaskScopeDescription()      // add_task_scope: "coverage scope, not enforced" replaces the authorization-boundary text
 	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds already seeds
 	// list_assets/insert_assets/report_finding/list_findings/list_companies together with
@@ -646,8 +706,11 @@ func (s *Server) seedTaskScopeDescription() {
 		if seed.Key != "add_task_scope" {
 			continue
 		}
+		previousCoverageDescription := strings.Replace(seed.Desc,
+			"it is the denominator of asset test coverage; this tool does not grant network access. In Docker mode the proxy enforces operator-approved scope; use network_access for a network approval request.",
+			"it is the denominator of asset test coverage; nothing blocks a tool call outside it.", 1)
 		_, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now()
-WHERE key='add_task_scope' AND system AND description=$2`, seed.Desc, oldTaskScopeDescription)
+WHERE key='add_task_scope' AND system AND description IN ($2,$3)`, seed.Desc, oldTaskScopeDescription, previousCoverageDescription)
 		if err != nil {
 			log.Printf("[tools] upgrade add_task_scope description: %v", err)
 		}
@@ -661,7 +724,7 @@ WHERE key='add_task_scope' AND system AND description=$2`, seed.Desc, oldTaskSco
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v7_list_facts_paging"
+	const flag = "tool_schema_refresh_v8_spawn_task_company_ids"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -746,7 +809,7 @@ func (s *Server) reseedGoalsPrompt() {
 // in history, and users who customized can recover from the version record. settings flag guard → done only once. Fresh DBs need nothing
 // (SeedPromptIfEmpty already seeds the latest default). Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedMainAgentPrompt() {
-	const flag = "mainagent_prompt_goalless_intent_v1"
+	const flag = "mainagent_prompt_orchestrator_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -767,7 +830,33 @@ func (s *Server) reseedMainAgentPrompt() {
 		log.Printf("[prompts] failed to refresh mainagent prompt to the new default: %v", err)
 		return
 	}
-	log.Printf("[prompts] mainagent prompt: appended a new default version (adds the ask-about-registering-a-goal-after-met step, one-time)")
+	log.Printf("[prompts] mainagent prompt: appended a new default version (orchestration-only rules, one-time)")
+}
+
+// reseedAutoPrompt refreshes the Auto agent prompt to the hardened orchestration
+// default on existing DBs (once per flag; old versions remain in prompt history).
+func (s *Server) reseedAutoPrompt() {
+	const flag = "auto_prompt_orchestrator_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	a, err := s.m.pg.GetAgentByKey("auto")
+	if err != nil || a == nil {
+		return
+	}
+	tmpl := agent.BuiltinPromptSeeds()["auto"]
+	if tmpl == "" {
+		return
+	}
+	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+		return
+	}
+	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+		log.Printf("[prompts] failed to refresh auto prompt to the new default: %v", err)
+		return
+	}
+	log.Printf("[prompts] auto prompt: appended a new default version (explicit dispatch rules, one-time)")
 }
 
 // reseedPlannerPrompt refreshes the planner prompt to [the current code default] — the default body was slimmed down and "restraint" demoted to
@@ -803,11 +892,12 @@ func (s *Server) reseedPlannerPrompt() {
 
 // reseedWorkerPrompt refreshes the worker prompt to [the current code default] — the record_fact section of the default body dropped the whole "for negative conclusions,
 // write observations + tentative readings" sentence and decoupled confidence (observed/inferred) from "whether this intent's options are exhausted" (these easily mislead the planner),
-// and tightened per-item facts arrays to the rare exception of "fully independent of each other, impossible to merge". Bumped the flag to v3 so existing old DBs refresh once more.
+// and tightened per-item facts arrays to the rare exception of "fully independent of each other, impossible to merge". v5: evidence quotes output lines only
+// and the command goes in detail, matching the provenance check. Bump the flag so existing old DBs refresh once more.
 // SeedPromptIfEmpty is first-insert-only; versions already in old DBs never got it, so version management [appends a new version] and switches to it; old versions stay in history and can be recovered.
 // settings flag guard → done only once. Fresh DBs need nothing. Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_compact_v4"
+	const flag = "worker_prompt_compact_v5"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -828,7 +918,7 @@ func (s *Server) reseedWorkerPrompt() {
 		log.Printf("[prompts] failed to refresh worker prompt to the new default: %v", err)
 		return
 	}
-	log.Printf("[prompts] worker prompt: appended a new default version (context-lookup section narrowed to list_assets/list_findings, dropping list_facts/node_detail/asset_neighbors, one-time)")
+	log.Printf("[prompts] worker prompt: appended a new default version (evidence quotes output lines only, the command goes in detail, one-time)")
 }
 
 // reporterToolCallMessage must unconditionally require reading get_finding_traffic once before writing the report.
@@ -1088,11 +1178,38 @@ func (s *Server) seedAutoDefaultBindings() {
 		keys = append(keys, t.Name())
 	}
 	keys = append(keys, platformToolKeys...)
-	// Asset tools: Auto operating the platform often views/registers assets and manages company scopes.
-	keys = append(keys, "insert_assets", "add_company_scope", "list_assets")
+	// Asset & task-goal tools: Auto operating the platform views/registers assets,
+	// manages company scopes, and adds goals/constraints to existing tasks.
+	keys = append(keys, "insert_assets", "add_company_scope", "list_assets", "set_goals", "set_constraints")
 	if err := s.m.pg.AddAgentToToolBinding("auto", keys); err != nil {
 		log.Printf("[auto] default binding failed: %v", err)
 		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// seedAutoGoalConstraintBindings binds set_goals and set_constraints onto "auto"
+// and refreshes their stored schemas (adding the optional task_id property) ONCE
+// on existing DBs. Fresh DBs already get both from BuiltinToolSeeds().
+func (s *Server) seedAutoGoalConstraintBindings() {
+	const flag = "auto_goal_constraint_bindings_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if err := s.m.pg.AddAgentToToolBinding("auto", []string{"set_goals", "set_constraints"}); err != nil {
+		log.Printf("[auto] set_goals/set_constraints default binding failed: %v", err)
+		return
+	}
+	refresh := map[string]bool{"set_goals": true, "set_constraints": true}
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if !refresh[sd.Key] {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
+			log.Printf("[tools] refresh %s schema failed: %v", sd.Key, err)
+			return
+		}
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 }

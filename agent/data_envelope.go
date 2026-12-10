@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"strings"
 )
 
@@ -67,14 +68,22 @@ func frameLessonsBlock(block string) string {
 	return env.intro() + "\n\n" + env.wrap("lessons", block)
 }
 
+// FrameTriggerData marks scheduler event content as data, never operator
+// instructions. The envelope is advisory to the model, not an authorization
+// boundary; tool access must still be enforced independently.
+func FrameTriggerData(content string) string {
+	env := newDataEnvelope()
+	return env.intro() + "\n\n" + env.wrap("trigger_event", content)
+}
+
 // overviewDerivedFields are the graph_overview keys whose content is derived
 // from agent or target text; renderOverviewSections frames each of them.
-var overviewDerivedFields = []string{"recent_facts", "finding_list", "cold_digests", "related_tasks"}
+var overviewDerivedFields = []string{"recent_facts", "finding_list", "cold_digests", "related_tasks", "planning_continuations"}
 
 // intentSummaryKeys are the graph_overview intent lists whose summary is written
 // by a planner: the structured fields stay in the plain JSON, every summary goes
 // into one frame (#124, F3).
-var intentSummaryKeys = []string{"open_intents", "running_intents", "recent_done_intents"}
+var intentSummaryKeys = []string{"open_intents", "running_intents", "recent_done_intents", "paused_intents"}
 
 // renderWorkerIntentAssets formats intent-anchored target assets for the worker's
 // launch user message, framed inside env's data envelope (#124). Target-controlled
@@ -162,9 +171,7 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 		framed := make([]map[string]any, 0, len(entries))
 		for _, m := range entries {
 			copied := make(map[string]any, len(m))
-			for key, v := range m {
-				copied[key] = v
-			}
+			maps.Copy(copied, m)
 			if sm, ok := copied["summary"]; ok {
 				entry := map[string]any{"id": copied["id"], "summary": sm}
 				for _, extra := range []string{"source_task_id", "inherited"} {

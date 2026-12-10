@@ -26,12 +26,75 @@ func TestMatchAssetInterceptRules(t *testing.T) {
 			[]string{"a.example.com"}, nil, nil, false, ""},
 		{"exact IP hit", []AssetInterceptRule{rule("exact_ip", "203.0.113.5", true)},
 			nil, []string{"203.0.113.5"}, nil, true, "203.0.113.5"},
+		// GHSA-3vq4/GHSA-v6j2: a non-canonical rule spelling must still match a
+		// canonical target instead of failing open.
+		{"exact IP fully expanded IPv6 rule", []AssetInterceptRule{rule("exact_ip", "0:0:0:0:0:0:0:1", true)},
+			nil, []string{"::1"}, nil, true, "::1"},
+		{"exact IP mapped IPv4 rule", []AssetInterceptRule{rule("exact_ip", "::FFFF:203.0.113.5", true)},
+			nil, []string{"203.0.113.5"}, nil, true, "203.0.113.5"},
+		{"exact IP zone-qualified target", []AssetInterceptRule{rule("exact_ip", "fe80::1", true)},
+			nil, []string{"fe80::1%eth0"}, nil, true, "fe80::1%eth0"},
+		{"non-IP exact rule never matches", []AssetInterceptRule{rule("exact_ip", "01.02.03.04", true)},
+			nil, []string{"1.2.3.4"}, nil, false, ""},
+		{"exact domain rule with trailing dot", []AssetInterceptRule{rule("exact_domain", "Example.COM.", true)},
+			[]string{"example.com"}, nil, nil, true, "example.com"},
+		{"exact domain rule against uppercase target", []AssetInterceptRule{rule("exact_domain", "example.com", true)},
+			[]string{"EXAMPLE.com."}, nil, nil, true, "EXAMPLE.com."},
+		{"exact domain IDNA rule", []AssetInterceptRule{rule("exact_domain", "bücher.example", true)},
+			[]string{"xn--bcher-kva.example"}, nil, nil, true, "xn--bcher-kva.example"},
+		{"fuzzy domain uppercase trailing-dot rule", []AssetInterceptRule{rule("fuzzy_domain", "EXAMPLE.COM.", true)},
+			[]string{"api.example.com"}, nil, nil, true, "api.example.com"},
+		{"domain suffix hits the domain itself", []AssetInterceptRule{rule("domain_suffix", "example.com", true)},
+			[]string{"EXAMPLE.com."}, nil, nil, true, "EXAMPLE.com."},
+		{"domain suffix hits a subdomain", []AssetInterceptRule{rule("domain_suffix", "example.com", true)},
+			[]string{"a.b.example.com"}, nil, nil, true, "a.b.example.com"},
+		{"domain suffix wildcard spelling", []AssetInterceptRule{rule("domain_suffix", "*.Example.COM.", true)},
+			[]string{"api.example.com"}, nil, nil, true, "api.example.com"},
+		{"domain suffix leading-dot spelling", []AssetInterceptRule{rule("domain_suffix", ".example.com", true)},
+			[]string{"api.example.com"}, nil, nil, true, "api.example.com"},
+		{"domain suffix IDNA rule", []AssetInterceptRule{rule("domain_suffix", "bücher.example", true)},
+			[]string{"shop.xn--bcher-kva.example"}, nil, nil, true, "shop.xn--bcher-kva.example"},
+		// Where fuzzy_domain's substring match hits, a label-boundary suffix must not.
+		{"domain suffix misses a name that only contains it", []AssetInterceptRule{rule("domain_suffix", "example.com", true)},
+			[]string{"a.example.com.evil.net"}, nil, nil, false, ""},
+		{"domain suffix misses a longer last label", []AssetInterceptRule{rule("domain_suffix", "example.com", true)},
+			[]string{"a.example.community"}, nil, nil, false, ""},
+		{"domain suffix misses a longer first label", []AssetInterceptRule{rule("domain_suffix", "example.com", true)},
+			[]string{"badexample.com"}, nil, nil, false, ""},
+		{"domain suffix misses the parent domain", []AssetInterceptRule{rule("domain_suffix", "api.example.com", true)},
+			[]string{"example.com"}, nil, nil, false, ""},
+		{"fuzzy domain hits a name that only contains it", []AssetInterceptRule{rule("fuzzy_domain", ".example.com", true)},
+			[]string{"a.example.com.evil.net"}, nil, nil, true, "a.example.com.evil.net"},
+		{"empty domain suffix no hit", []AssetInterceptRule{rule("domain_suffix", "*.", true)},
+			[]string{"example.com"}, nil, nil, false, ""},
+		{"fuzzy IP uppercase rule", []AssetInterceptRule{rule("fuzzy_ip", "FE80::", true)},
+			nil, []string{"fe80::1"}, nil, true, "fe80::1"},
 		{"fuzzy IP prefix hit", []AssetInterceptRule{rule("fuzzy_ip", "203.0.113.", true)},
 			nil, []string{"203.0.113.99"}, nil, true, "203.0.113.99"},
+		// Another spelling of the same address must not slip past a fuzzy rule,
+		// whichever side carries it.
+		{"fuzzy IP fully expanded IPv6 target", []AssetInterceptRule{rule("fuzzy_ip", "::1", true)},
+			nil, []string{"0:0:0:0:0:0:0:1"}, nil, true, "0:0:0:0:0:0:0:1"},
+		{"fuzzy IP zero-padded IPv6 target", []AssetInterceptRule{rule("fuzzy_ip", "::1", true)},
+			nil, []string{"::0001"}, nil, true, "::0001"},
+		{"fuzzy IP padded uppercase IPv6 target", []AssetInterceptRule{rule("fuzzy_ip", "2001:db8::", true)},
+			nil, []string{"2001:0DB8:0000:0000:0000:0000:0000:0005"}, nil, true, "2001:0DB8:0000:0000:0000:0000:0000:0005"},
+		{"fuzzy IP fully expanded IPv6 rule", []AssetInterceptRule{rule("fuzzy_ip", "0:0:0:0:0:0:0:1", true)},
+			nil, []string{"::1"}, nil, true, "::1"},
+		{"fuzzy IP mapped IPv4 target", []AssetInterceptRule{rule("fuzzy_ip", "203.0.113.5", true)},
+			nil, []string{"::ffff:cb00:7105"}, nil, true, "::ffff:cb00:7105"},
+		{"fuzzy IP zone-qualified target", []AssetInterceptRule{rule("fuzzy_ip", "fe80::1", true)},
+			nil, []string{"FE80:0:0:0:0:0:0:1%eth0"}, nil, true, "FE80:0:0:0:0:0:0:1%eth0"},
+		{"fuzzy IP still misses another address", []AssetInterceptRule{rule("fuzzy_ip", "::1", true)},
+			nil, []string{"0:0:0:0:0:0:0:2"}, nil, false, ""},
+		{"fuzzy IP matches a range as written", []AssetInterceptRule{rule("fuzzy_ip", "10.0.", true)},
+			nil, []string{"10.0.0.0/8"}, nil, true, "10.0.0.0/8"},
 		{"CIDR hit", []AssetInterceptRule{rule("cidr", "192.168.0.0/16", true)},
 			nil, []string{"192.168.5.20"}, nil, true, "192.168.5.20"},
 		{"CIDR no hit", []AssetInterceptRule{rule("cidr", "192.168.0.0/16", true)},
 			nil, []string{"10.0.0.1"}, nil, false, ""},
+		{"CIDR zone-qualified target", []AssetInterceptRule{rule("cidr", "fe80::/10", true)},
+			nil, []string{"fe80::1%eth0"}, nil, true, "fe80::1%eth0"},
 		{"exact URL hit", []AssetInterceptRule{rule("exact_url", "https://a.gov.cn/login", true)},
 			nil, nil, []string{"https://a.gov.cn/login"}, true, "https://a.gov.cn/login"},
 		{"fuzzy URL hits path", []AssetInterceptRule{rule("fuzzy_url", "/admin", true)},
@@ -97,6 +160,20 @@ func TestEvaluateAssetGate(t *testing.T) {
 	); d.Allowed {
 		t.Fatal("interception should take priority over allow")
 	}
+
+	// 7. A domain_suffix allow-list admits the site and refuses look-alikes
+	// that fuzzy_domain would admit.
+	suffix := []AssetInterceptRule{rule("domain_suffix", "example.com", true)}
+	for host, want := range map[string]bool{
+		"example.com":              true,
+		"api.example.com":          true,
+		"api.example.com.evil.net": false,
+		"api.example.community":    false,
+	} {
+		if d := EvaluateAssetGate(nil, suffix, []string{host}, nil, nil); d.Allowed != want {
+			t.Fatalf("domain_suffix allow-list: %s allowed=%v, want %v", host, d.Allowed, want)
+		}
+	}
 }
 
 func TestAssetInterceptCandidates(t *testing.T) {
@@ -126,5 +203,16 @@ func TestAssetInterceptCandidates(t *testing.T) {
 	_, ips, _ := b.interceptCandidates()
 	if r, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("cidr", "10.0.0.0/8", true)}, nil, ips, nil); !ok {
 		t.Fatalf("an IP in a URL should be hit by CIDR, ips=%v rule=%+v", ips, r)
+	}
+
+	// A zone-qualified or expanded IPv6 URL host is an IP too, not a domain.
+	for _, u := range []string{"http://[fe80::1%25eth0]:8080/x", "http://[FE80:0:0:0:0:0:0:1]/"} {
+		c := &Asset{Type: "service", URL: u}
+		_, ips, _ := c.interceptCandidates()
+		for _, r := range []AssetInterceptRule{rule("exact_ip", "fe80::1", true), rule("fuzzy_ip", "fe80::1", true), rule("cidr", "fe80::/10", true)} {
+			if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{r}, nil, ips, nil); !ok {
+				t.Fatalf("URL %s: %s rule %s missed, ips=%v", u, r.Kind, r.Pattern, ips)
+			}
+		}
 	}
 }

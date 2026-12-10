@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -175,9 +176,7 @@ func sendThrough(t *testing.T, tr *Traffic, proxyURL, method, target, body strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	for k, vs := range header {
-		req.Header[k] = vs
-	}
+	maps.Copy(req.Header, header)
 	resp, err := proxyClient(t, tr, proxyURL).Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -445,7 +444,7 @@ func TestRewriteTraceFailureRollsBack(t *testing.T) {
 		}
 	}
 	out := logs.String()
-	if !strings.Contains(out, "failed to record a rewritten exchange of 127.0.0.1 (writing rewrite trace; rules [7])") {
+	if !strings.Contains(out, "failed to record rewritten exchange") || !strings.Contains(out, "host=127.0.0.1") || !strings.Contains(out, "rules=[7]") {
 		t.Fatalf("log: %q", out)
 	}
 	for _, leak := range []string{"secret-path", "XYZ123", "client-path", "forced"} {
@@ -474,7 +473,7 @@ func TestRewriteRequestErrorRedactedAndCleared(t *testing.T) {
 	}
 	waitFor(t, "empty snapshot table", func() bool { e, tb := tr.snaps.counts(); return e == 0 && tb == 0 })
 	out := logs.String()
-	if !strings.Contains(out, "a request to 127.0.0.1 rewritten by rules [3] failed (class transport_error)") {
+	if !strings.Contains(out, "rewritten request failed") || !strings.Contains(out, "host=127.0.0.1") || !strings.Contains(out, "rules=[3]") || !strings.Contains(out, "class=transport_error") {
 		t.Fatalf("log: %q", out)
 	}
 	for _, leak := range []string{"XYZ123", "client-path", dead, "refused"} {
@@ -570,7 +569,7 @@ func TestSnapshotSweepDebounce(t *testing.T) {
 	tb.reserve(key(1), live)
 	tb.tick() // first sweep: none before
 	start := tb.sweeps.Load()
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		tb.requestSweep()
 		tb.tick()
 	}
@@ -616,7 +615,7 @@ func TestSnapshotSweeperStopsOnClose(t *testing.T) {
 // capacity tombstone stands for the flow.
 func TestSnapshotCapacityTombstone(t *testing.T) {
 	tb := newSnapTable()
-	for i := 0; i < maxSnapEntries; i++ {
+	for i := range maxSnapEntries {
 		e, _ := liveEntry(1)
 		if !tb.reserve(key(i), e) {
 			t.Fatalf("reservation %d failed", i)
@@ -638,7 +637,7 @@ func TestSnapshotCapacityTombstone(t *testing.T) {
 
 	// The 64 MiB budget bounds the entries too.
 	tb = newSnapTable()
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		e, _ := liveEntry(1 << 20)
 		if !tb.reserve(key(i), e) {
 			t.Fatalf("reservation %d failed", i)
@@ -935,7 +934,7 @@ func TestRewriteSinkRecoverKeepsFlow(t *testing.T) {
 	if n := countRows(t, tr, "exchanges"); n != 1 {
 		t.Fatalf("%d exchanges", n)
 	}
-	if out := logs.String(); !strings.Contains(out, "class panic") || strings.Contains(out, "/p") {
+	if out := logs.String(); !strings.Contains(out, "class=panic") || strings.Contains(out, "/p") {
 		t.Fatalf("log %q", out)
 	}
 }

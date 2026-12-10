@@ -180,6 +180,56 @@ func TestTargetOnlyGuardAppliesBuiltinDenyRules(t *testing.T) {
 	}
 }
 
+// The seeded recursive-force-delete rule holds for every shell spelling of the
+// command: Bash removes quotes, backslashes and line continuations and decodes
+// $'...' before it runs rm, so the hook decides on the same words. Both the
+// worker guard and the target-only guard read the rules from the database.
+func TestBuiltinRecursiveDeleteRuleDecodesShellWords(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	const ruleMsg = "Recursive force delete is forbidden"
+	denied := []string{
+		`rm -rf ./x`,
+		`r\m -rf ./x`,
+		`r''m -rf ./x`,
+		`"r"m -rf ./x`,
+		`/bin/r\m -rf ./x`,
+		`$'r\x6d' -rf ./x`,
+		`rm -r''f ./x`,
+		`rm $'-rf' ./x`,
+		`rm -r$'f' ./x`,
+		`rm -R -$'f' ./x`,
+		`command r\m --recursive ./x`,
+		"r\\\nm -rf ./x",
+		"rm -r \\\n -f ./x",
+		"cd ./w\nr\\m -rf ./x",
+		"true\nrm -rf ./x",
+	}
+	for name, g := range map[string]*Guard{
+		"worker guard":      NewWithInterceptor(intercept.New(d)),
+		"target-only guard": NewTargetOnly(intercept.New(d)),
+	} {
+		for _, cmd := range denied {
+			input, _ := json.Marshal(map[string]string{"command": cmd})
+			if block, msg := pre(g, context.Background(), "Bash", string(input)); !block || !strings.Contains(msg, ruleMsg) {
+				t.Errorf("%s: %q block=%v msg=%q, want the recursive-force-delete rule", name, cmd, block, msg)
+			}
+		}
+		input, _ := json.Marshal(map[string]string{"command": "rm -r ./x"})
+		if block, msg := pre(g, context.Background(), "Bash", string(input)); block {
+			t.Errorf("%s: rm -r without force was blocked: %s", name, msg)
+		}
+	}
+}
+
 // A deny rule with an oversized message reaches the model capped, with the
 // platform framing and the guidance intact.
 func TestDenyRuleReasonIsCapped(t *testing.T) {
@@ -277,6 +327,67 @@ func TestUnreadableRuleStoreBlocksCalls(t *testing.T) {
 	pre(g, context.Background(), "Bash", `{"command":"ls -la"}`)
 	if a := g.Audit(); len(a) != 1 || a[0].Action != "block" {
 		t.Errorf("audit = %+v, want one block entry", a)
+	}
+}
+
+// A deferred custom tool and every MCP tool run through ExecuteExtraTool: the
+// hook sees the wrapper, never the inner name. A deny rule keyed on the real
+// tool used to never apply (GHSA-f7fv).
+func TestExecuteExtraToolDenyAppliesToInnerTool(t *testing.T) {
+	gdb := newGateDB(t) // a real interceptor, so a call no rule covers reaches the judge without panicking
+	gdb.ic.SetRulesForTest([]db.InterceptRule{{
+		ID: 1, Name: "deny the inner tool", Enabled: true, Priority: 50,
+		MatchTarget: "tool_name", MatchType: "regex", Action: "deny",
+		Pattern: `^(?:probe_deferred|mcp__scan__run)$`, Message: "the inner tool is forbidden",
+	}})
+	g := NewWithInterceptor(gdb.ic)
+	for _, name := range []string{"probe_deferred", "mcp__scan__run"} {
+		input := `{"tool_name":"` + name + `","params":{"target":"203.0.113.7"}}`
+		block, msg := pre(g, context.Background(), "ExecuteExtraTool", input)
+		if !block || !strings.Contains(msg, "the inner tool is forbidden") {
+			t.Errorf("%s: block=%v msg=%q, want the inner deny", name, block, msg)
+		}
+	}
+}
+
+// The stricter of the wrapper and inner decisions wins: a wrapper rule can
+// neither skip an inner deny nor relax it.
+func TestExecuteExtraToolStricterDecisionWins(t *testing.T) {
+	wrapperAllow := db.InterceptRule{ID: 1, Name: "allow the wrapper", Enabled: true, Priority: 500,
+		MatchTarget: "tool_name", MatchType: "regex", Action: "allow", Pattern: `^ExecuteExtraTool$`}
+	wrapperDeny := db.InterceptRule{ID: 2, Name: "deny the wrapper", Enabled: true, Priority: 500,
+		MatchTarget: "tool_name", MatchType: "regex", Action: "deny", Pattern: `^ExecuteExtraTool$`, Message: "the wrapper is forbidden"}
+	inner := func(id int64, action, message string) db.InterceptRule {
+		return db.InterceptRule{ID: id, Name: action + " the inner tool", Enabled: true, Priority: 10,
+			MatchTarget: "tool_name", MatchType: "regex", Action: action, Pattern: `^probe_deferred$`, Message: message}
+	}
+	const call = `{"tool_name":"probe_deferred","params":{}}`
+	tests := []struct {
+		name      string
+		rules     []db.InterceptRule
+		wantBlock bool
+		wantMsg   string
+	}{
+		{"inner deny beats wrapper allow", []db.InterceptRule{wrapperAllow, inner(3, "deny", "the inner tool is forbidden")}, true, "the inner tool is forbidden"},
+		{"inner allow cannot relax a wrapper deny", []db.InterceptRule{wrapperDeny, inner(4, "allow", "")}, true, "the wrapper is forbidden"},
+		{"wrapper deny outranks an inner ask", []db.InterceptRule{wrapperDeny, inner(5, "ask", "approve the inner tool")}, true, "the wrapper is forbidden"},
+		{"inner allow alone passes", []db.InterceptRule{inner(6, "allow", "")}, false, ""},
+	}
+	for _, tt := range tests {
+		ic := intercept.New(nil)
+		ic.SetRulesForTest(tt.rules)
+		block, msg := pre(NewWithInterceptor(ic), context.Background(), "ExecuteExtraTool", call)
+		if block != tt.wantBlock || (tt.wantMsg != "" && !strings.Contains(msg, tt.wantMsg)) {
+			t.Errorf("%s: block=%v msg=%q, want block=%v msg containing %q", tt.name, block, msg, tt.wantBlock, tt.wantMsg)
+		}
+	}
+}
+
+// actionRank is the strictness order the wrapper merge relies on.
+func TestActionRankOrdersDenyAskAllow(t *testing.T) {
+	if !(actionRank("deny") > actionRank("ask") && actionRank("ask") > actionRank("allow") && actionRank("allow") > actionRank("")) {
+		t.Fatalf("actionRank does not order deny > ask > allow > none: %d %d %d %d",
+			actionRank("deny"), actionRank("ask"), actionRank("allow"), actionRank(""))
 	}
 }
 

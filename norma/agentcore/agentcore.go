@@ -415,10 +415,30 @@ func (s *Session) Resume(sessionID string) error {
 	return nil
 }
 
-// cleanResumed drops trailing assistant tool calls whose results were never
-// persisted — a crash mid-tool would otherwise leave a dangling tool_use that
-// the API rejects.
+// cleanResumed repairs resumed transcript history:
+//  1. strips BlockThinking blocks with an empty signature (e.g. an interrupted
+//     stream before signature arrival) and drops any emptied messages;
+//  2. runs llm.PairToolBlocks across the full history (not only trailing turns)
+//     so non-trailing orphan tool_use / tool_result pairs are dropped cleanly.
 func cleanResumed(msgs []llm.Message) []llm.Message {
+	filtered := make([]llm.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Role == llm.RoleAssistant {
+			kept := make([]llm.ContentBlock, 0, len(m.Content))
+			for _, b := range m.Content {
+				if b.Type == llm.BlockThinking && strings.TrimSpace(b.Signature) == "" {
+					continue
+				}
+				kept = append(kept, b)
+			}
+			if len(kept) == 0 {
+				continue
+			}
+			m = llm.Message{Role: m.Role, Content: kept}
+		}
+		filtered = append(filtered, m)
+	}
+	msgs = llm.PairToolBlocks(filtered)
 	for len(msgs) > 0 {
 		last := msgs[len(msgs)-1]
 		if last.Role == llm.RoleAssistant && len(last.ToolUses()) > 0 {

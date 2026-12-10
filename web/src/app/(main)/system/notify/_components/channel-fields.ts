@@ -13,6 +13,7 @@ export const KIND_LABEL: Record<string, string> = {
   webhook: t("Generic Webhook"),
   telegram: "Telegram",
   email: t("Email"),
+  slack: "Slack",
 };
 
 // Config field definitions per channel.
@@ -44,7 +45,9 @@ export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
       key: "secret",
       label: t("Signing secret"),
       kind: "password",
-      help: t("Fill in when the robot's security settings use 'Sign'; leave empty for 'Custom keywords' or when no security setting is enabled"),
+      help: t(
+        "Fill in when the robot's security settings use 'Sign'; leave empty for 'Custom keywords' or when no security setting is enabled",
+      ),
     },
   ],
   feishu: [
@@ -54,7 +57,12 @@ export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
       kind: "text",
       placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
     },
-    { key: "secret", label: t("Signature verification secret"), kind: "password", help: t("Fill in when the robot enables 'Signature verification'; otherwise leave empty") },
+    {
+      key: "secret",
+      label: t("Signature verification secret"),
+      kind: "password",
+      help: t("Fill in when the robot enables 'Signature verification'; otherwise leave empty"),
+    },
   ],
   wecom: [
     {
@@ -77,13 +85,29 @@ export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
         { value: "GET", label: t("GET (no body)") },
       ],
     },
-    { key: "headers", label: t("Custom headers"), kind: "kv", help: t("One KEY=VALUE per line, e.g. Authorization=Bearer xxx") },
+    {
+      key: "headers",
+      label: t("Custom headers"),
+      kind: "kv",
+      help: t("One KEY=VALUE per line, e.g. Authorization=Bearer xxx"),
+    },
     {
       key: "body_template",
       label: t("Body template"),
       kind: "textarea",
       help: t(
         "Leave empty to use the built-in default template. Variables: {{.Title}} {{.Batch}} {{.Count}} {{.HomeURL}} {{.SentAt}}, plus .Name/.VulnClass/.Severity/.Summary/.Assets/.DetailURL/.StatusLabel under range .Items. Use {{json .Xxx}} instead of {{.Xxx}} to insert strings, or quotes in titles will break the JSON.",
+      ),
+    },
+  ],
+  slack: [
+    {
+      key: "webhook",
+      label: "Webhook URL",
+      kind: "text",
+      placeholder: "https://hooks.slack.com/services/...",
+      help: t(
+        "In Slack: create an app at api.slack.com/apps, turn on Incoming Webhooks, click 'Add New Webhook', pick a channel (or yourself for direct messages) and paste the URL here. Each URL posts to one destination; to notify several, add one notification channel here per URL. Treat the URL as a secret.",
       ),
     },
   ],
@@ -111,7 +135,12 @@ export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
     { key: "password", label: t("Password / auth code"), kind: "password" },
     { key: "from", label: t("From"), kind: "text", placeholder: "artex@example.com" },
     { key: "to", label: t("Recipients"), kind: "list", help: t("Separate multiple addresses with commas") },
-    { key: "tls", label: t("Implicit TLS"), kind: "switch", help: t("On for port 465; keep off for 587 (STARTTLS is automatic)") },
+    {
+      key: "tls",
+      label: t("Implicit TLS"),
+      kind: "switch",
+      help: t("On for port 465; keep off for 587 (STARTTLS is automatic)"),
+    },
   ],
 };
 

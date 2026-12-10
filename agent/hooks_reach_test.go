@@ -105,12 +105,13 @@ func newHookReachFixture(t *testing.T) hookReachFixture {
 	t.Helper()
 	d := testDB(t)
 	t.Cleanup(func() { _ = d.Close() })
-	expID, err := d.CreateExploration("hook reach probe", "prove tool calls reach the hooks")
+	on := true
+	task, err := d.CreateTaskWithOptions("hook reach probe", "prove tool calls reach the hooks", db.TaskCreateOptions{TargetGate: &on})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM explorations WHERE id=$1`, expID) })
-	f := hookReachFixture{expID: expID, taskID: fmt.Sprint(expID), ts: d.Exploration(expID), workDir: t.TempDir()}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	f := hookReachFixture{expID: task.ExplorationID, taskID: fmt.Sprint(task.ID), ts: d.Exploration(task.ExplorationID), workDir: t.TempDir()}
 	f.marker = filepath.Join(f.workDir, "tool-ran")
 	input, _ := json.Marshal(map[string]string{"command": "touch " + f.marker})
 	f.bash = string(input)
@@ -139,12 +140,16 @@ func TestPlannerToolCallReachesHooks(t *testing.T) {
 func TestMainAgentToolCallReachesHooks(t *testing.T) {
 	f := newHookReachFixture(t)
 	hooks := &recordingHooks{}
-	main := NewMainAgent(toolCallThenStop("Bash", f.bash), "test-model", f.workDir, nil, 0, 3)
-	if _, err := main.Chat(f.ctx, f.expID, 0, nil, f.ts, "probe goal", "status?", hooks, nil, nil, nil, nil, nil); err != nil {
+	main := NewMainAgent(toolCallThenStop("add_hint", `{"text":"focus on auth"}`), "test-model", f.workDir, nil, 0, 3)
+	if _, err := main.Chat(f.ctx, f.expID, 0, nil, f.ts, "probe goal", "focus on auth", hooks, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	hooks.assertOneScopedCall(t, "Bash", f.taskID)
-	f.assertToolDidNotRun(t)
+	hooks.assertOneScopedCall(t, "add_hint", f.taskID)
+	if hints, err := f.ts.ListByKind("hint", 10); err != nil {
+		t.Fatal(err)
+	} else if len(hints) != 0 {
+		t.Fatalf("blocked add_hint still wrote %d hint node(s)", len(hints))
+	}
 }
 
 func TestWorkerToolCallReachesHooks(t *testing.T) {

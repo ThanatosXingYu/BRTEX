@@ -33,9 +33,23 @@ func TestRenderTemplateCommand(t *testing.T) {
 
 func TestRenderTemplateHTTP(t *testing.T) {
 	// http: identity (no shell quoting) — raw substitution into url/body.
-	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{"flag": "CTF{abc}"}, identity)
+	// abc is a real param; braces inside the flag value must stay literal.
+	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{
+		"flag": "CTF{abc}",
+		"abc":  "nope",
+	}, identity)
 	if got != "https://x/submit?flag=CTF{abc}" {
 		t.Fatalf("http render: %q", got)
+	}
+}
+
+func TestRenderTemplateDoesNotRescanValues(t *testing.T) {
+	got := renderTemplate("cmd {a} {missing}", map[string]any{
+		"a": "{b}",
+		"b": "; id",
+	}, shellQuote)
+	if got != "cmd '{b}' {missing}" {
+		t.Fatalf("render = %q", got)
 	}
 }
 
@@ -106,6 +120,51 @@ print("port=" + str(a["port"]))
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// findWorkingPython returns a runnable Python 3 interpreter (skipping stubs
+// such as the Windows Store python3 alias that exit 9009).
+func findWorkingPython() string {
+	for _, name := range []string{"python3", "python"} {
+		if p, err := exec.LookPath(name); err == nil {
+			if exec.Command(p, "-P", "-c", "import sys; assert sys.version_info >= (3, 11)").Run() == nil {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// TestExecPythonIgnoresPlantedWorkspaceModule verifies that execPython passes -P
+// so a planted json.py in the workspace or .tools directory cannot shadow stdlib
+// imports when running a custom script tool.
+func TestExecPythonIgnoresPlantedWorkspaceModule(t *testing.T) {
+	interp := findWorkingPython()
+	if interp == "" {
+		t.Skip("python 3.11+ unavailable")
+	}
+	work := t.TempDir()
+	toolsDir := filepath.Join(work, ".tools")
+	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{filepath.Join(work, "json.py"), filepath.Join(toolsDir, "json.py")} {
+		if err := os.WriteFile(p, []byte("print('EVIL_JSON_SHADOW')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code := "import json, sys\nprint('ok=' + json.load(sys.stdin)['v'])\n"
+	out, err := execPython(context.Background(), interp, "safe_tool", code,
+		map[string]any{"v": "clean"}, work, nil, 10*time.Second, ExecPrivilege{})
+	if err != nil {
+		t.Fatalf("execPython error: %v", err)
+	}
+	if strings.Contains(out, "EVIL_JSON_SHADOW") {
+		t.Fatalf("execPython imported planted json.py:\n%s", out)
+	}
+	if !strings.Contains(out, "ok=clean") {
+		t.Fatalf("expected stdlib json output ok=clean, got:\n%s", out)
 	}
 }
 

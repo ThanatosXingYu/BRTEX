@@ -7,6 +7,7 @@ import (
 
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -22,12 +23,34 @@ import (
 // adds it, so the tool list keeps its order. caCert is the recording proxy's
 // CA, trusted to verify the HTTPS it re-signs. Each call goes through the shared
 // egress governor (see governedFetch). tools is not modified.
+// In ARTEX_SANDBOX=required mode each redirect hop is first checked against the
+// task's egress policy (sandboxRedirectCheck): through a proxy the sandbox
+// dialer only sees the proxy.
 func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert string) []actool.CoreTool {
 	scope, scoped := intercept.TargetScopeFromContext(ctx)
 	gated := scoped && scope.Enabled != nil && scope.Enabled()
-	webFetch := actool.NewWebFetch(actool.WebFetchConfig{Proxy: proxy, CACert: caCert, CheckRedirect: intercept.RedirectCheck("WebFetch"),
-		DialContext: intercept.PinnedDialer("WebFetch", scoped), DisableDirectRetry: gated})
-	return append(tools[:len(tools):len(tools)], governedFetch{webFetch})
+	dialer := intercept.PinnedDialer("WebFetch", scoped)
+	disableDirect := gated
+	checkRedirect := intercept.RedirectCheck("WebFetch")
+	var policyFn func(context.Context) *sandbox.EgressPolicy
+	if SandboxRequired() {
+		policyFn = func(callCtx context.Context) *sandbox.EgressPolicy {
+			if _, ok := SandboxRunInfoFromContext(callCtx); ok {
+				return SandboxEgressPolicy(callCtx)
+			}
+			return SandboxEgressPolicy(ctx)
+		}
+		dialer = sandboxScopeDialContextDynamic("WebFetch", policyFn, dialer)
+		checkRedirect = sandboxRedirectCheckDynamic(policyFn, checkRedirect)
+		disableDirect = true
+	}
+	webFetch := actool.NewWebFetch(actool.WebFetchConfig{Proxy: proxy, CACert: caCert, CheckRedirect: checkRedirect,
+		DialContext: dialer, DisableDirectRetry: disableDirect})
+	var wrapped actool.CoreTool = governedFetch{webFetch}
+	if SandboxRequired() {
+		wrapped = &sandboxScopeWebFetchTool{CoreTool: wrapped, policyFn: policyFn}
+	}
+	return append(tools[:len(tools):len(tools)], wrapped)
 }
 
 // egressGovernor resolves the governor of a WebFetch call, once per call so a
@@ -59,4 +82,11 @@ func (f governedFetch) Call(ctx context.Context, input json.RawMessage, tc *acto
 	return egress.Do(egressGovernor(), ctx, u, func() (actool.Result, error) {
 		return f.CoreTool.Call(ctx, input, tc)
 	})
+}
+
+// NewWebFetchTool builds a WebFetch tool configured for ctx (including
+// ARTEX_SANDBOX=required scope enforcement when SandboxRequired() is true).
+func NewWebFetchTool(ctx context.Context, proxy, caCert string) actool.CoreTool {
+	tools := withWebFetch(ctx, nil, proxy, caCert)
+	return tools[len(tools)-1]
 }

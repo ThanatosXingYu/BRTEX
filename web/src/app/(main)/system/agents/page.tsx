@@ -1,30 +1,11 @@
 "use client";
 
 import * as React from "react";
-import { toast } from "sonner";
-import { Bot, PlusIcon, Trash2Icon } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
+import { Bot, PlusIcon, Trash2Icon } from "lucide-react";
+import { toast } from "sonner";
+
+import { AgentEditor } from "@/components/agent-editor";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -36,23 +17,31 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { AgentEditor } from "@/components/agent-editor";
+import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import type { Agent } from "@/lib/types";
 
+import { createAgentDialogReducer, initialCreateAgentDialogState } from "./_state/create-agent-dialog.reducer";
+
 // AgentGridCard is one clickable tile opening the agent's editor drawer. Custom
 // (non-builtin) agents get a delete button.
-function AgentGridCard({
-  agent,
-  onOpen,
-  onDeleted,
-}: {
-  agent: Agent;
-  onOpen: () => void;
-  onDeleted: () => void;
-}) {
+function AgentGridCard({ agent, onOpen, onDeleted }: { agent: Agent; onOpen: () => void; onDeleted: () => void }) {
   async function del() {
     try {
       await api.deleteAgent(agent.key);
@@ -85,7 +74,7 @@ function AgentGridCard({
           )}
         </div>
         <p className="text-muted-foreground line-clamp-2 min-h-8 text-xs">
-          {agent.description || t("(no description)")}
+          {agent.description ? agent.description : t("(no description)")}
         </p>
         <div className="text-muted-foreground flex flex-wrap gap-1.5 text-[10px]">
           <span className="rounded border px-1.5 py-0.5">MCP {agent.mcp_count ?? 0}</span>
@@ -109,7 +98,9 @@ function AgentGridCard({
             <AlertDialogHeader>
               <AlertDialogTitle>{t('Delete agent "{name}"?', { name: agent.name })}</AlertDialogTitle>
               <AlertDialogDescription>
-                {t("This also deletes its prompt, variables, visibility and tool bindings. This action cannot be undone.")}
+                {t(
+                  "This also deletes its prompt, variables, visibility and tool bindings. This action cannot be undone.",
+                )}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
@@ -124,26 +115,22 @@ function AgentGridCard({
 }
 
 function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) {
-  const [open, setOpen] = React.useState(false);
-  const [key, setKey] = React.useState("");
-  const [name, setName] = React.useState("");
-  const [description, setDescription] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
+  const [state, dispatch] = React.useReducer(createAgentDialogReducer, initialCreateAgentDialogState);
+  const { open, form } = state;
+  const { key, name, description } = form;
+  const busy = state.requests.create.pending;
 
   async function create() {
-    setBusy(true);
+    dispatch({ type: "request/started", key: "create" });
     try {
       const a = await api.createAgent(key.trim(), name.trim(), description.trim());
       toast.success(t('Agent "{name}" created', { name: a.name }));
-      setOpen(false);
-      setKey("");
-      setName("");
-      setDescription("");
+      dispatch({ type: "created" });
       onCreated(a.key);
     } catch (e) {
       toast.error(t("Create failed: {error}", { error: (e as Error).message }));
     } finally {
-      setBusy(false);
+      dispatch({ type: "request/finished", key: "create" });
     }
   }
 
@@ -151,7 +138,7 @@ function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) 
   const canCreate = keyOk && name.trim().length > 0 && !busy;
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={(o) => dispatch({ type: "openChanged", open: o })}>
       <DialogTrigger asChild>
         <Button size="sm">
           <PlusIcon /> {t("Create agent")}
@@ -173,7 +160,7 @@ function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) 
               id="agent-key"
               placeholder={t("e.g. research_helper")}
               value={key}
-              onChange={(e) => setKey(e.target.value)}
+              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { key: e.target.value } })}
               className="font-mono"
             />
             {key.length > 0 && !keyOk && (
@@ -188,7 +175,7 @@ function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) 
               id="agent-name"
               placeholder={t("e.g. Research assistant")}
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { name: e.target.value } })}
             />
           </div>
           <div className="grid gap-1.5">
@@ -198,7 +185,7 @@ function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) 
               placeholder={t("One line on what this agent does")}
               rows={2}
               value={description}
-              onChange={(e) => setDescription(e.target.value)}
+              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { description: e.target.value } })}
             />
           </div>
         </div>
@@ -217,7 +204,10 @@ export default function AgentsPage() {
   const [editKey, setEditKey] = React.useState<string | null>(null);
 
   const reload = React.useCallback(() => {
-    api.agents().then(setAgents).catch(() => setAgents([]));
+    api
+      .agents()
+      .then(setAgents)
+      .catch(() => setAgents([]));
   }, []);
   React.useEffect(() => {
     reload();
@@ -263,7 +253,7 @@ export default function AgentsPage() {
       <Sheet open={!!editing} onOpenChange={(o) => !o && setEditKey(null)}>
         <SheetContent
           side="right"
-          className="flex flex-col gap-0 p-0 data-[side=right]:w-[45vw] data-[side=right]:sm:max-w-[45vw]"
+          className="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-2xl"
         >
           {editing && (
             <>
