@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-#
 # Multi-stage build: `docker compose up -d --build` (or `docker build .`) produces
 # the complete image from source. No prebuilt binary in the build context is needed,
 # so a fresh `git clone` builds — dist/ is git-ignored and is no longer required.

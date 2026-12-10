@@ -177,9 +177,9 @@ type TaskCreateOptions struct {
 	// chain instead of the single active head. nil = off (default), preserving
 	// the ordered-failover semantics.
 	LLMRotate *bool
-	// TargetGate controls the approval gate for asset targets. When nil, it
-	// defaults ON for any task with a scope (CompanyIDs or InterceptRules) and
-	// OFF for unscoped tasks; pass an explicit false pointer to opt out.
+	// TargetGate controls the optional approval gate for asset targets. BRTEX
+	// defaults it OFF for every new task so agents can explore autonomously;
+	// pass an explicit true pointer to opt in.
 	TargetGate *bool
 	// CompanyScopeByAgent marks CompanyIDs supplied by an LLM orchestration tool
 	// (spawn_task) rather than an authenticated operator. The link is inserted
@@ -276,13 +276,10 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		rotate = *opts.LLMRotate
 	}
 	t.LLMRotate = rotate
-	hasScope := len(opts.CompanyIDs) > 0 || len(opts.InterceptRules) > 0
-	targetGateOptOut := false
+	targetGateOptOut := true
 	if opts.TargetGate != nil {
 		t.TargetGate = *opts.TargetGate
 		targetGateOptOut = !*opts.TargetGate
-	} else {
-		t.TargetGate = hasScope
 	}
 	if err := tx.QueryRow(`
 INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate, target_gate_opt_out)

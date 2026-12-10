@@ -147,22 +147,6 @@ func TestProductionSessionsOfferNoBackgroundTaskTools(t *testing.T) {
 		assertNoBackgroundTaskTools(t, prov)
 	})
 
-	t.Run("main agent", func(t *testing.T) {
-		d := testDB(t)
-		t.Cleanup(func() { _ = d.Close() })
-		expID, err := d.CreateExploration("bgtools main agent", "no background-task tools")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM explorations WHERE id=$1`, expID) })
-		prov := &captureToolNamesProvider{}
-		m := NewMainAgent(prov, "test-model", workDir, nil, 0, 1)
-		if _, err := m.Chat(t.Context(), expID, 0, nil, d.Exploration(expID), "verify goal", "status?", nil, nil, nil, nil, nil, nil); err != nil {
-			t.Fatal(err)
-		}
-		assertNoBackgroundTaskTools(t, prov)
-	})
-
 	t.Run("worker", func(t *testing.T) {
 		d := testDB(t)
 		t.Cleanup(func() { _ = d.Close() })
@@ -229,21 +213,6 @@ func TestSessionsWithoutBashOfferNoBackgroundTaskTools(t *testing.T) {
 		}
 	})
 
-	t.Run("main agent", func(t *testing.T) {
-		d := testDB(t)
-		t.Cleanup(func() { _ = d.Close() })
-		expID, err := d.CreateExploration("bgtools main agent off", "no background-task tools")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM explorations WHERE id=$1`, expID) })
-		prov := &captureToolNamesProvider{}
-		m := NewMainAgent(prov, "test-model", workDir, nil, 0, 1)
-		if _, err := m.Chat(t.Context(), expID, 0, nil, d.Exploration(expID), "verify goal", "status?", nil, nil, nil, nil, nil, nil); err != nil {
-			t.Fatal(err)
-		}
-		assertNoBackgroundTaskTools(t, prov)
-	})
 }
 
 func TestHasShellTool(t *testing.T) {

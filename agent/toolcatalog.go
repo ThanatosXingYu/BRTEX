@@ -39,12 +39,12 @@ type ToolSeed struct {
 //
 // Deliberately EXCLUDES the SDK general tools actool.DefaultTools() (Read/Write/
 // Edit/MultiEdit/LS/Glob/Grep/Bash): whether an agent receives them is decided
-// by its role in code (execution agents — planner/worker/pentest/custom — get
-// them; pure orchestration agents — auto and mainagent — do not), and most of
-// their documentation lives in Prompt() (this table only covers Description(),
-// which would create misleading half-coverage). Not seeded → no DB row →
-// ToolResolve passes them through untouched for agents whose base includes them.
-// Only artex's own domain tools enter the table as manageable.
+// by its role in code (planner/worker/pentest/custom/mainagent get them; the
+// auto orchestration agent does not), and most of their documentation lives in
+// Prompt() (this table only covers Description(), which would create misleading
+// half-coverage). Not seeded → no DB row → ToolResolve passes them through
+// untouched for agents whose base includes them. Only artex's own domain tools
+// enter the table as manageable.
 func builtinToolsByAgent() map[string][]actool.CoreTool {
 	ts := NewToolSet(nil, "")
 	return map[string][]actool.CoreTool{

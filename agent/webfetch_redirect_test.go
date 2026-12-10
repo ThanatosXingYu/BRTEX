@@ -100,10 +100,10 @@ func fetchInputJSON(u string) string {
 // Each agent kind that carries WebFetch runs a scripted WebFetch on a URL that
 // redirects to a target no pin covers. The hooks let the call run, so the hop
 // is what the gate sees: each kind must stop at the hop, leave the redirect
-// target untouched and open one request for it. Orchestration-only agents
-// (auto, mainagent) carry no WebFetch at all. The origin is pinned first: the
-// hooks never check it here, and the pinned dialer (step 2.1) connects only to
-// a pinned target.
+// target untouched and open one request for it. The auto orchestration agent
+// carries no WebFetch; mainagent keeps it for direct inspection. The origin is
+// pinned first: the hooks never check it here, and the pinned dialer (step 2.1)
+// connects only to a pinned target.
 func TestWebFetchRedirectCheckWiredOnEveryAgentKind(t *testing.T) {
 	for _, kind := range []string{"worker", "planner", "pentest", "chat"} {
 		t.Run(kind, func(t *testing.T) {

@@ -14,7 +14,6 @@ import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.
 import { cn } from "@/lib/utils";
 
 import { SearchDialog } from "./sidebar/search-dialog";
-import { TargetGatePostureBanner } from "./target-gate-posture-banner";
 
 // Task detail pages stay as-is: they bring their own header/Tabs and padding, so no extra global header or padding is stacked here.
 function isFullBleed(pathname: string) {
@@ -38,33 +37,15 @@ export function MainContent({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   // Only set when the backend has the opt-in update check on (ARTEX_UPDATE_CHECK) and found a newer release.
   const [latest, setLatest] = useState("");
-  // Set when the server started with agent isolation degraded (server/isolation.go): the self-test failure.
-  const [degraded, setDegraded] = useState<string | null>(null);
-
   useEffect(() => {
     api
       .health()
       .then((h) => {
         const l = h.latest_version ?? "";
         setLatest(l && getLocalStorageValue(UPDATE_DISMISSED_KEY) !== l ? l : "");
-        setDegraded(h.isolation?.mode === "degraded" ? (h.isolation.reason ?? "") : null);
       })
       .catch(() => undefined);
   }, []);
-
-  // Not dismissible: it stays as long as the server runs without agent isolation.
-  const isolationBanner =
-    degraded !== null ? (
-      <div
-        role="alert"
-        title={degraded}
-        className="flex shrink-0 items-center justify-center gap-2 border-b border-destructive/40 bg-destructive/10 px-4 py-1 text-destructive text-xs"
-      >
-        {t(
-          "Agent isolation is degraded: agent shells, tools and file tools run with the server's identity and may read its keys, config and database credentials.",
-        )}
-      </div>
-    ) : null;
 
   const updateBanner = latest ? (
     <div className="flex shrink-0 items-center justify-center gap-2 border-b bg-muted/50 px-4 py-1 text-xs">
@@ -88,8 +69,6 @@ export function MainContent({ children }: { children: ReactNode }) {
   if (isFullBleed(pathname)) {
     return (
       <>
-        {isolationBanner}
-        <TargetGatePostureBanner />
         {updateBanner}
         {children}
       </>
@@ -98,8 +77,6 @@ export function MainContent({ children }: { children: ReactNode }) {
 
   return (
     <>
-      {isolationBanner}
-      <TargetGatePostureBanner />
       {updateBanner}
       <header
         className={cn(

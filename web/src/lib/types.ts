@@ -41,7 +41,7 @@ export interface Task {
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // asset coverage feature switch (fixed at creation, on by default); false = do not compute/show coverage
   planning?: TaskPlanning; // planner recovery state; task detail only, absent without a planner_progress row
-  target_gate?: boolean; // target approval gate (opt-in; defaults on for scoped tasks); off = no network-target approval and no target rule enforcement
+  target_gate?: boolean; // optional target approval gate; BRTEX defaults off = autonomous probing
 }
 
 // TaskPlanning is the planner_progress row of GET /tasks/{id}.

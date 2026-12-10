@@ -120,7 +120,7 @@ func TestRotateSecretKeyAtomicallyReencryptsAndInvalidatesSessions(t *testing.T)
 	}
 }
 
-func TestTaskTargetGateDefaultsOnWhenScoped(t *testing.T) {
+func TestTaskTargetGateDefaultsOffEvenWhenScoped(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		SkipPGUnavailable(t, err)
@@ -137,29 +137,31 @@ func TestTaskTargetGateDefaultsOnWhenScoped(t *testing.T) {
 		t.Fatal("unscoped task unexpectedly defaulted TargetGate=true")
 	}
 
-	// Task scoped with InterceptRules defaults ON.
+	// BRTEX task creation is autonomous by default, even when it carries scope
+	// or interception rules used for coverage.
 	rules := []TaskInterceptRuleInput{{Enabled: true, Action: "allow", Kind: "exact_domain", Pattern: "scoped.example.test"}}
 	byRules, err := d.CreateTaskWithOptions("scoped-rules", "goal", TaskCreateOptions{InterceptRules: rules})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.DeleteTask(byRules.ID) })
-	if !byRules.TargetGate {
-		t.Fatal("task with InterceptRules should default TargetGate=true")
+	if byRules.TargetGate {
+		t.Fatal("task with InterceptRules should default TargetGate=false")
 	}
 
-	// Explicit opt-out on scoped task turns TargetGate OFF.
-	off := false
-	optedOut, err := d.CreateTaskWithOptions("scoped-optout", "goal", TaskCreateOptions{InterceptRules: rules, TargetGate: &off})
+	// The gate remains available as an explicit opt-in for operators who want
+	// manual target approval on a particular task.
+	on := true
+	optedIn, err := d.CreateTaskWithOptions("scoped-optin", "goal", TaskCreateOptions{InterceptRules: rules, TargetGate: &on})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(optedOut.ID) })
-	if optedOut.TargetGate {
-		t.Fatal("explicit TargetGate=false opt-out on scoped task was ignored")
+	t.Cleanup(func() { _ = d.DeleteTask(optedIn.ID) })
+	if !optedIn.TargetGate {
+		t.Fatal("explicit TargetGate=true opt-in on scoped task was ignored")
 	}
 
-	// Task scoped with CompanyIDs defaults ON.
+	// A company-scoped task also defaults OFF.
 	compName := fmt.Sprintf("Scoped Target Gate Co %d", time.Now().UnixNano())
 	compID, _, _, _, _, err := d.Companies().CreateCompanyWithScope(compName, "", []ScopeInput{{Kind: "domain", Value: "co.example.test"}}, "test", true)
 	if err != nil {
@@ -171,7 +173,7 @@ func TestTaskTargetGateDefaultsOnWhenScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.DeleteTask(byCompany.ID) })
-	if !byCompany.TargetGate {
-		t.Fatal("task with CompanyIDs should default TargetGate=true")
+	if byCompany.TargetGate {
+		t.Fatal("task with CompanyIDs should default TargetGate=false")
 	}
 }

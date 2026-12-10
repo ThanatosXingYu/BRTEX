@@ -70,11 +70,9 @@ func toolNameSet(tools []actool.CoreTool) map[string]bool {
 	return out
 }
 
-// TestOrchestratorAgentsExcludeExecutionTools pins issue #544:
-//   - auto receives only its orchestration/domain tools (no DefaultTools, no WebFetch, no Skill);
-//   - mainagent receives MainAgentTools only (no DefaultTools, no WebFetch);
-//   - solo pentest, custom chat assistants, and workers keep Bash and WebFetch.
-func TestOrchestratorAgentsExcludeExecutionTools(t *testing.T) {
+// TestAgentToolBoundaries covers the BRTEX split: auto remains orchestration
+// only, while mainagent keeps its historical direct shell/file/WebFetch path.
+func TestAgentToolBoundaries(t *testing.T) {
 	oldAug, oldRes := ToolAugment(), ToolResolve()
 	t.Cleanup(func() {
 		SetToolAugment(oldAug)
@@ -95,7 +93,7 @@ func TestOrchestratorAgentsExcludeExecutionTools(t *testing.T) {
 	})
 
 	workDir := t.TempDir()
-	forbiddenForOrchestrators := []string{"Bash", "Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep", "WebFetch", "Skill"}
+	forbiddenForAuto := []string{"Bash", "Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep", "WebFetch", "Skill"}
 
 	t.Run("auto chat gets orchestration tools only", func(t *testing.T) {
 		prov := &captureToolNamesProvider{}
@@ -109,7 +107,7 @@ func TestOrchestratorAgentsExcludeExecutionTools(t *testing.T) {
 				t.Errorf("auto missing orchestration tool %q (got: %v)", want, got)
 			}
 		}
-		for _, bad := range forbiddenForOrchestrators {
+		for _, bad := range forbiddenForAuto {
 			if got[bad] {
 				t.Errorf("auto must not have execution tool %q", bad)
 			}
@@ -144,24 +142,24 @@ func TestOrchestratorAgentsExcludeExecutionTools(t *testing.T) {
 		}
 	})
 
-	t.Run("mainagent has MainAgentTools and no Bash/Write/Edit/WebFetch", func(t *testing.T) {
+	t.Run("mainagent keeps domain and execution tools", func(t *testing.T) {
 		ts := NewToolSet(nil, "human")
-		tools, _, cleanup := AugmentTools(t.Context(), "mainagent", ts.DropCoverageTools(ts.MainAgentTools()))
+		base := append(ts.DropCoverageTools(ts.MainAgentTools()), defaultTools(workDir)...)
+		tools, _, cleanup := AugmentTools(t.Context(), "mainagent", base)
 		defer cleanup()
+		tools = withWebFetch(t.Context(), tools, "", "")
 		got := toolNameSet(tools)
-		for _, want := range []string{"graph_overview", "add_hint", "add_intent", "steer_work", "set_goals", "set_constraints", "list_findings"} {
+		for _, want := range []string{
+			"graph_overview", "add_hint", "add_intent", "steer_work", "set_goals", "set_constraints", "list_findings",
+			"Bash", "Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep", "WebFetch",
+		} {
 			if !got[want] {
-				t.Errorf("mainagent missing domain tool %q", want)
-			}
-		}
-		for _, bad := range forbiddenForOrchestrators {
-			if got[bad] {
-				t.Errorf("mainagent must not have execution tool %q", bad)
+				t.Errorf("mainagent missing tool %q", want)
 			}
 		}
 	})
 
-	t.Run("mainagent live chat advertises no Bash/Write/Edit/WebFetch", func(t *testing.T) {
+	t.Run("mainagent live chat advertises shell, files and WebFetch", func(t *testing.T) {
 		d := testDB(t)
 		t.Cleanup(func() { _ = d.Close() })
 		expID, err := d.CreateExploration("mainagent tools", "verify orchestration-only")
@@ -175,14 +173,12 @@ func TestOrchestratorAgentsExcludeExecutionTools(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := prov.seen()
-		for _, want := range []string{"graph_overview", "add_hint", "add_intent", "set_goals", "set_constraints"} {
+		for _, want := range []string{
+			"graph_overview", "add_hint", "add_intent", "set_goals", "set_constraints",
+			"Bash", "Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep", "WebFetch",
+		} {
 			if !got[want] {
 				t.Errorf("mainagent chat missing %q", want)
-			}
-		}
-		for _, bad := range forbiddenForOrchestrators {
-			if got[bad] {
-				t.Errorf("mainagent chat must not have %q", bad)
 			}
 		}
 	})

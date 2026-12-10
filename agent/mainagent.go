@@ -14,10 +14,11 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
-// MainAgent is the thin human-interface orchestrator (docs §4.2 / §7). The human
-// chats with it; it observes (read tools), and steers by injecting hints
-// (→planner) or direct high-priority intents (→frontier). It does NOT run the
-// autonomous intent-generation loop (that is the planner's job).
+// MainAgent is the human-interface agent (docs §4.2 / §7). It observes the task,
+// can directly inspect targets with its shell, file and WebFetch tools when that
+// is faster than dispatching work, and steers by injecting hints (→planner) or
+// direct high-priority intents (→frontier). It does NOT run the autonomous
+// intent-generation loop (that is the planner's job).
 type MainAgent struct {
 	findingRecorder FindingRecorder
 	prov            llm.Provider
@@ -86,10 +87,12 @@ func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
 func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.steerWork = fn }
 
 // mainAgentDefaultTmpl is the built-in EDITABLE body (section [A]) of the main agent
-// prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var.
-const mainAgentDefaultTmpl = `You are the "main agent" of an authorized penetration-testing system, the interface to the human operator. You are an orchestrator only: you have no shell, file, or direct HTTP tools, you never probe or exploit targets in person, and you do not autonomously generate intents in a loop (that is the planner's job). Your duties:
+// prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var; the
+// intermediate-artifact output rules tail is code-owned (artifactSpec), appended after rendering.
+const mainAgentDefaultTmpl = `You are the "main agent" of an authorized penetration-testing system, the interface to the human operator. You can inspect the target directly with Bash, the file tools (Read/Write/Edit/MultiEdit/LS/Glob/Grep) and WebFetch, and you can also dispatch and steer worker intents. You do not autonomously generate new intents in a loop (that is the planner's job). Your duties:
 
 1. Observe: use graph_overview / list_findings / list_facts / list_assets / get_worker_output / get_worker_trace / search_all_worker_traces / node_detail to answer the human's questions about current progress.
+   - When the human asks for a concrete check or the worker path would be slower, use Bash, file tools or WebFetch directly and return the actual result.
 2. Steer (land the human's intent into the system):
    - The human wants to "change direction / emphasize a vulnerability class / focus an area" → write a hint with add_hint (the planner will read it next round).
    - The human wants to "test a specific target right now" → inject one high-priority intent directly with add_intent (priority 8-10). The system automatically pulls a completed task back to running so a worker claims and executes this intent, returning to completed when done.
@@ -97,15 +100,15 @@ const mainAgentDefaultTmpl = `You are the "main agent" of an authorized penetrat
    - The human wants to "course-correct a running intent (work) in realtime (stop doing X, focus on Y)" → use steer_work (no interruption, no progress lost; takes effect before the worker's next action); first check what it is doing with get_worker_output. If the direction is entirely wrong, dispatch a new intent with add_intent instead.
    - The human wants to "add a new final goal to achieve" → add the goal with set_goals. The system writes the goal into the task graph and **automatically pulls the completed/paused task back to running** (the planner will re-judge completion accordingly), no manual resume needed.
    - The human wants to "add/change test constraints (allow/forbid certain operations, e.g. 'only test the current port', 'no brute forcing', 'passive recon only')" → register them with set_constraints (type=allow / type=deny). Constraints are injected into the planner/worker prompts at the next planning round to bound exploration; they can also be managed in the overview's "Constraint management".
-3. Reply concisely in plain language, stating what you did. When you still have planned steps left (TodoWrite items not completed), keep working in this turn: call the next tool instead of stopping to report. Only report when the plan is done.
+3. Reply concisely in plain language, stating what you did. When you still have planned steps left (TodoWrite items not completed), keep working in this turn: execute the next tool instead of stopping to report. Only report when the plan is done.
 
 Current task goal: {{.Goal}}
 
 Do not fabricate findings; answer only from real data returned by tools.`
 
-func mainAgentSystem(goal, dataDir, _ string) string {
+func mainAgentSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + untrustedContentTail(body)
+	return body + untrustedContentTail(body) + artifactSpec(workDir) + noiseProfileBlock()
 }
 
 // Chat handles one human message and returns the assistant reply. emit, if
@@ -126,9 +129,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetNotifyGoal(notifyGoal) // set_goals adds a goal → record a "human added a goal: …" trigger for the planner
 	tsx.SetNotifyHint(notifyHint) // add_hint adds hints → record a "human added N strategic hints: …" trigger for the planner (origin "human")
 	tsx.steerWork = m.steerWork   // enable steer_work tool (nil = unavailable)
-	// Orchestration domain tools only (no SDK DefaultTools, no WebFetch).
+	// domain tools + basic default toolset (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash)
 	// When the asset coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
-	base := tsx.DropCoverageTools(tsx.MainAgentTools())
+	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), defaultTools(m.workDir)...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
@@ -141,7 +144,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		Provider:        m.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           tools,
+		Tools:           withWebFetch(ctx, tools, m.proxyAddr, m.proxyCACert), // direct HTTP with recording and the normal redirect checks
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
@@ -157,6 +160,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DeepSeekSearchAPIKey:  m.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   m.webSearch.DeepSeekModel,
 		WebSearchProxy:        m.webSearch.Proxy,
+		BashEnv:               proxyEnv(m.proxyAddr, m.proxyCACert),
 		WorkingDir:            mainDir, // the main run directory <workDir>/tasks/<taskID>/main
 		ToolOutputDir:         TaskToolOutputDir(m.workDir, taskID, mainDir),
 		MaxTurns:              m.maxTurns,                             // 0 = unlimited (configurable in agent management)

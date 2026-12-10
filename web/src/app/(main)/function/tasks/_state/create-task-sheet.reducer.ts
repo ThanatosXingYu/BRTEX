@@ -47,7 +47,8 @@ export type CreateTaskForm = {
   interceptRules: AssetInterceptRuleInput[];
   /**
    * Target gate: the switch that decides whether the block rules above are matched against outbound network
-   * targets at all. "auto" sends nothing, so the backend keeps its default (on for scoped tasks, off otherwise).
+   * targets at all. BRTEX defaults new tasks to "off"; "auto" sends nothing and
+   * lets an API/integration follow the backend default.
    */
   targetGateMode: "auto" | "on" | "off";
   /** Test accounts declared at creation (#3); an empty password = the agent registers that account and records it. */
@@ -104,7 +105,7 @@ export const initialCreateTaskForm: CreateTaskForm = {
   seedFirstIntent: false,
   coverageEnabled: true,
   interceptRules: [],
-  targetGateMode: "auto",
+  targetGateMode: "off",
   credentials: [],
 };
 
