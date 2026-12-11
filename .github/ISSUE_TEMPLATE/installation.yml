@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for the report. Read [INSTALL.md](https://github.com/BaaRai/ARTEX/blob/main/INSTALL.md)
+        Thanks for the report. Read [INSTALL.md](https://github.com/ThanatosXingYu/BRTEX/blob/main/docs/INSTALL.md)
         first and try the matching troubleshooting section. Remove the setup token, passwords, API
         keys and target data from every output you paste.
   - type: input

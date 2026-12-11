@@ -2,7 +2,7 @@
 
 Audience: a first-time self-hoster who has Docker but has never seen ARTEX.
 Length: 75 to 90 seconds. Format: 16:9, 1080p, terminal and browser, captions, optional calm
-voiceover. The commands must match [INSTALL.md](../INSTALL.md); if the guide changes, update this
+voiceover. The commands must match [INSTALL.md](INSTALL.md); if the guide changes, update this
 script in the same pull request.
 
 ## Before recording

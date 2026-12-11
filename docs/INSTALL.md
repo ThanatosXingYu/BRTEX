@@ -90,7 +90,7 @@ docker compose -f docker-compose.yml -f docker-compose.desktop.yml up -d
 Use the same `-f` pair for later commands (`logs`, `up -d artex`, `down`). Docker Engine inside WSL2
 with the repository under `/mnt/c` has the same problem: use the overlay or move the checkout to the
 WSL2 native filesystem. See the README section
-[Docker Desktop on Windows and macOS](README.md#docker-desktop-on-windows-and-macos) for the
+[Docker Desktop on Windows and macOS](README-upstream.md#docker-desktop-on-windows-and-macos) for the
 migration of an existing `keys` and `data` directory.
 
 ### Access from another machine
@@ -118,10 +118,10 @@ not the console afterwards.
 
 ## Other installation paths
 
-- Prebuilt binaries and release archives: see [Installation](README.md#installation) options 3 and 5.
+- Prebuilt binaries and release archives: see [Installation](README-upstream.md#installation) options 3 and 5.
 - Build the binary from source: see option 4 in the same section.
 - Prebuilt GHCR images: `0.7.1` and later are published and pull anonymously; see
-  [Compose stack from the prebuilt image](README.md#compose-stack-from-the-prebuilt-image).
+  [Compose stack from the prebuilt image](README-upstream.md#compose-stack-from-the-prebuilt-image).
 
 ## Troubleshooting
 
@@ -212,7 +212,7 @@ misspelled or predates the first publish: set `ARTEX_IMAGE_TAG` to a published t
 Update a checkout build with `./update.sh`, or after a `git pull` rebuild the images with the two
 `docker compose … build` commands from [Option 2](#option-2-docker-compose-manual) (the
 `--profile build-only` one rebuilds the per-task sandbox images too) and run `docker compose up -d`.
-Back up PostgreSQL, `./data` and `./keys`: see [Backups](README.md#backups). A database
+Back up PostgreSQL, `./data` and `./keys`: see [Backups](README-upstream.md#backups). A database
 dump without `keys/secret.key` cannot restore the encrypted secrets.
 
 ## Getting help

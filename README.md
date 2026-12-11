@@ -1,99 +1,120 @@
 # BRTEX
 
-> 面向授权渗透测试的自托管多智能体平台。规划器拆解目标，执行器调用真实工具，每一条漏洞结论都与证明它的资产和 HTTP 流量绑定。
+> 面向授权渗透测试的自托管多智能体平台。规划、执行、资产、流量证据和归档均在一个实例内闭环。
 
-- 上游原始 README 已完整保留：[docs/README-upstream.md](docs/README-upstream.md)
-- 变更记录：[CHANGELOG.md](CHANGELOG.md) · 安全策略与报告渠道：[SECURITY.md](SECURITY.md)
-- 许可：AGPL-3.0（见 [LICENSE](LICENSE)）
+## 项目来源
 
----
+- 原始基线：[Autumn-27/ARTEX](https://github.com/Autumn-27)，基于最后的开源版本 v0.3.15。
+- 上游合并：[BaaRai/ARTEX](https://github.com/BaaRai/ARTEX)，当前同步到 `5967e8f0`（`v0.7.1-582-g5967e8f0`）。
+- 本地维护：[ThanatosXingYu/BRTEX](https://github.com/ThanatosXingYu/BRTEX)。
+- `norma/`：BRTEX 本地维护的 Norma `v0.4.13`，通过 `go.mod replace` 接入，用于保留断流续写等定制。
+- [RuoJi6/ARTEX](https://github.com/RuoJi6/ARTEX) 仅用于功能对比，未合入。
 
-## 一、这是什么
+BRTEX 保留 BaaRai 的主干能力，并叠加面向长期无人值守、国内网络和 Windows Docker Desktop 的修改。
 
-BRTEX 是 ARTEX 的私有维护分支，宿主环境为自建 Docker + PostgreSQL，前端为 Next.js 嵌入式控制台，后端为 Go 单二进制。
+## 核心调整
 
-它解决的问题很具体：把"人对 AI 说一句话，AI 输出一段泛泛的建议"变成"目标被拆成可执行的意图，执行器真的去跑工具，结果写回图谱，结论带着可复核的流量证据"。
+- **断流续写**：保留已输出的正文和思考，修复工具块配对，丢弃未收全的工具调用，并从断点继续。
+- **故障重试**：同 Provider 断流固定重试 10 次、间隔 10 秒；模型池使用分阶段冷却。
+- **长上下文恢复**：压缩支持 3 次重试、单次 3 分钟、总时限 10 分钟；空正文和截断结果判定失败。
+- **主 Agent 自动化**：保留 Bash、文件工具和 WebFetch；Todo 未完成时执行有界续跑。
+- **自主探测**：新任务默认关闭 `target_gate`，不显示目标审批、Scope 审批和隔离降级横幅；目标审批仍可按任务显式启用。
+- **国内网络**：Web 搜索支持 Bing 和百度；构建使用 npmmirror、goproxy.cn 和清华 TUNA。
+- **Windows 部署**：归档支持复制回退和断点恢复；默认关闭沙箱并禁用执行身份降级，避免绑定目录递归 `chown`。
+- **数据与证据**：保留 BaaRai 的流量抓包、扫描结果导入、资产图谱、漏洞流量绑定、复测、归档和报告能力。
+- **效率优化**：合入 Planner 进度、假设/能力台账、结构化扫描导入、Prompt Cache、LLM 故障切换和多模型轮转。
 
-## 二、与上游相比改了什么
-
-本项目以 [Autumn-27 的 ARTEX](https://github.com/Autumn-27)（AGPL-3.0，闭源前最后的开源版本 v0.3.15 基线）为起点，并结合 [BaaRai/ARTEX](https://github.com/BaaRai/ARTEX) 最新主线进行优化。当前同步点为 `5967e8f0`（2026-12-09，`v0.7.1-582-g5967e8f0`）。上游的架构、流量抓包、图谱、归档等能力完整保留，BRTEX 在此基础上做了面向"长期无人值守运行 + 国内网络环境"的定向改造：
-
-本次上游同步必须保留以下 BRTEX 定制：断流续写与工具块修复、主 Agent 有界续跑、压缩重试与空正文失败、国内搜索、Unicode 配置清洗、Windows 归档复制回退，以及固定的 10 次/10 秒断流重试策略。BaaRai 新增的思考块/截断 fail-closed、工具 context 并发保护和结构化 MCP 内容回退同时保留。
-
-### 1. 断流不再中断任务
-
-模型网关在上游截断连接时，原实现会直接丢弃已产生的半截输出并以错误结束。BRTEX 的 harness 层改为：
-
-- **保留已交付内容**：已流出的正文/思考保留进历史，已执行的工具调用与结果正确配对；
-- **丢弃被截断的工具调用**：参数没收全的工具块不会以 `{}` 执行；
-- **注入续写指令**：要求模型从断点继续（不道歉、不复述、不重头开始），最多 3 次，且不计入轮次上限；
-- **识别两类"假完成"**：网关把累计思维链镜像进正文、以及思考阶段被截断后正文为空，两者都不会被当成正常结束。
-
-配合同 provider 断流重试 10 次（固定 10s 间隔）与熔断冷却梯度 30s→1m→1m→2m→5m→10m，长任务在抖动网络上可以自己走完。
-
-### 2. 主 Agent 不再"说一句就停"
-
-主 Agent 是每条人类消息一次性运行，原实现在模型只输出一段正文、不调工具时即收尾，需要人工反复发"继续"。BRTEX 增加了一层有界续跑钩子：当本轮没有任何工具调用、而 Agent 自己的 TodoWrite 计划里仍有未完成项时，注入一次"执行下一步"的阻塞消息，工具轮后自动重置配额，上限 3 次；计划已清空、或用户只是提问时完全不干预。同时修正了提示词中"汇报即收尾"的倾向。
-
-Main Agent 同时保留原版的直接执行能力：Bash、Read/Write/Edit/MultiEdit、LS/Glob/Grep 和 WebFetch。简单检查可以直接完成，复杂任务仍可交给 Planner/Worker。
-
-### 3. 上下文压缩更耐故障
-
-压缩超时从 5 分钟放宽到 10 分钟，单块压缩失败重试 3 次（每次 3 分钟上限、间隔 10s），避免一次卡顿导致整块上下文长期无法压缩。
-
-### 4. 国内网络可用
-
-- `web_search` 新增 **Bing（cn.bing.com）** 与 **百度** 两个无密钥、国内直连后端，设置页可直接切换；
-- 镜像构建时 npm 走 npmmirror、Go 模块走 goproxy.cn、apt 走清华 TUNA，纯源码可在国内网络下构建；
-- LLM 配置中的 URL/密钥/代理会清洗不可见 Unicode 字符（零宽字符、BOM 等），这是"粘贴后一直解析失败"的常见来源。
-
-### 5. 归档在 Windows 挂载点上可用
-
-任务归档原实现只做目录 rename；在 Docker Desktop 的 Windows 绑定挂载上，rename 会因为文件被占用而失败，整个归档直接失败。BRTEX 增加了**日志化复制回退**：rename 失败即转为复制，中途中断可续跑或回滚；同时归档重试会清空上一次失败的残留快照文件，避免 `O_EXCL` 冲突。
-
-### 6. MCP 与 Shell 的健壮性
-
-- 远程/内置 MCP 在服务端只返回 `structuredContent`、没有文本块时回退读取它，不再出现"成功但空白"；
-- Bash 工具在超时或取消时终止整棵进程树（Windows 用 `taskkill /T`），避免残留子进程占着任务文件导致归档失败。
-
-### 7. 自主探测与自建部署策略
-
-上游在创建任务时强制目标不少于 80 字符且必须包含具体目标（URL/域名/IP/路径）。BRTEX 取消这两条硬限制，短目标和纯分析型目标都可直接创建；新密码最短长度维持 8 位。密钥字段静态加密、会话撤销等基础保护保留。
-
-BRTEX 自用模式默认以自主探测为先：
-
-- 新任务默认关闭 `target_gate`；已有任务通过 migration 30 关闭目标审批并从等待队列中释放；
-- 页面不再显示目标审批、Scope 审批和 Agent 隔离降级横幅；
-- `target_gate`、拦截规则和 Scope 审批代码仍保留，可对单个任务显式启用；
-- Windows Docker Desktop 部署默认 `ARTEX_SANDBOX=off`，避免对整个数据目录递归 `chown` 导致启动卡死；需要隔离时可单独启用 runner/worker profile。
-
-### 8. 其他
-
-- 版本检查指向本仓库的 Release；
-- 更新策略改为本地构建或发布包升级（上游已移除页面一键自更新）；
-- 修复了 Windows 绑定挂载下启动时对整棵数据目录递归 `chown` 导致的启动卡死（通过 `-exec-uid=-1` 关闭执行身份降级，与旧版行为一致）。
-
-## 三、部署
+## 部署
 
 ```bash
 git clone https://github.com/ThanatosXingYu/BRTEX.git
 cd BRTEX
-cp .env.example .env     # 至少设置 POSTGRES_PASSWORD；可选填 LLM Key
+cp .env.example .env
 docker compose up -d --build
 ```
 
-首次访问 http://localhost:8787 会进入 `/setup`，需要启动日志里打印的一次性 setup token：
+首次启动后访问 `http://127.0.0.1:8787/setup`，setup token 位于：
 
 ```bash
 docker compose logs artex | grep "Setup token"
 ```
 
-镜像名为 `brtex:latest`（`./install.sh` / `./update.sh` 会本地构建）。数据持久化在 `./data` 与 `postgres` 卷上；密钥字段加密使用 `.env` 的 `ARTEX_SECRET_KEY` 或 `./keys/secret.key`，**该钥匙丢失后加密配置不可恢复，请单独备份**。
+运行数据保存在 `data/` 与 PostgreSQL `pgdata` 卷，身份密钥保存在 `keys/`。备份时必须同时保留数据库、`data/` 和 `keys/`。
 
-## 四、引用上游文档
+详细文档：
 
-上游 README 已原样保存在 [docs/README-upstream.md](docs/README-upstream.md)，其中包含完整的架构说明、功能清单（流量抓包与改写规则、HAR 导入导出、S3 归档、POE 漏洞验证、意图租约、覆盖台账、分层预算、i18n 等）、配置项参考、运维与开发说明。BRTEX 未改动的部分均以上游文档为准。
+- [安装](docs/INSTALL.md)
+- [架构](docs/ARCHITECTURE.md)
+- [运维](docs/OPS.md)
+- [沙箱](docs/SANDBOX.md)
+- [上游 README](docs/README-upstream.md)
+- [安全策略](.github/SECURITY.md)
+- [贡献指南](.github/CONTRIBUTING.md)
 
-## 五、免责声明
+## 目录结构
 
-本项目仅用于**获得明确书面授权**的渗透测试与安全评估。使用者需自行确保具备对目标系统的测试授权，并遵守所在地区法律法规。作者不对任何未授权使用造成的后果负责。
+### 运行时与管理
+
+| 目录 | 用途 |
+|---|---|
+| `agent` | Agent 构建、Planner/Worker/Main Agent、提示词、预算与执行守卫。 |
+| `server` | HTTP API、任务引擎、认证、调度、归档和嵌入式前端。 |
+| `web` | Next.js 控制台。 |
+| `db` | PostgreSQL 数据模型、schema、迁移和持久化操作。 |
+| `norma` | 本地维护的 Agent SDK，包含 BRTEX 定制补丁。 |
+| `cmd` | `artex`、runner、MCP bridge、证据校验等命令入口。 |
+| `config` | 配置加载、校验和运行参数。 |
+| `sidequestion` | 主 Agent 旁路提问、检查点和上下文捕获。 |
+
+### 安全与执行边界
+
+| 目录 | 用途 |
+|---|---|
+| `intercept` | 工具审批、目标门禁、规则匹配和命令拦截。 |
+| `guard` | Bash argv 解析、命令策略和工具调用守卫。 |
+| `sandbox` | Runner、Worker、Kubernetes/Docker 隔离和任务出口策略。 |
+| `hardening` | 安全回归、规则检查和加固验证。 |
+| `egress` | 目标请求节速、噪声配置和出口治理。 |
+| `egress-guard` | 导出任务出口范围并提供外部代理约束。 |
+| `llmpolicy` | LLM Provider 的缓存亲和和请求策略。 |
+
+### 渗透测试能力
+
+| 目录 | 用途 |
+|---|---|
+| `traffic` | HTTP、SOCKS5、TCP/UDP 抓包、回放、改写、HAR 和流量存储。 |
+| `evidence` | 证据存储、校验和离线验证。 |
+| `enrich` | DNS、HTTP 和站点信息自动补全。 |
+| `report` | 漏洞与任务报告生成。 |
+| `skills` | 内置 Agent Skills。 |
+| `wordlists` | 内置路径、参数、子域等字典。 |
+| `knowledge` | ATT&CK、CWE、WSTG 等静态知识数据。 |
+| `ghidra` | Ghidra 静态分析 sidecar 客户端。 |
+| `extension` | 面向已认证目标的浏览器扩展。 |
+
+### 集成与基础设施
+
+| 目录 | 用途 |
+|---|---|
+| `archivestore` | 本地与 S3 任务归档后端。 |
+| `chatbridge` | Telegram 等聊天平台接入和远程审批。 |
+| `notify` | Webhook、机器人等通知渠道。 |
+| `llmpool` | LLM 健康检查、故障切换和模型池调度。 |
+| `llmrec` | LLM 请求、响应、用量和延迟记录。 |
+| `mcphttp` | Streamable HTTP MCP 客户端。 |
+| `deploy` | Helm 等部署清单。 |
+| `scripts` | 安装、备份、恢复、密钥轮换等运维脚本。 |
+| `.github` | Issue/PR 模板、贡献指南、安全策略和依赖更新。 |
+
+### 文档与资源
+
+| 目录 | 用途 |
+|---|---|
+| `docs` | 安装、架构、运维、沙箱、归档和专项设计文档。 |
+| `screenshots` | README 与文档使用的界面截图。 |
+
+根目录中的 `Dockerfile*` 定义主程序、Worker、Runner、Egress Proxy 和 MCP 镜像；`docker-compose*.yml` 提供不同部署组合；`build.sh`、`install.sh`、`update.sh`、`start.sh` 和 `start.bat` 是构建与启动入口。
+
+## 许可
+
+AGPL-3.0，详见 [LICENSE](LICENSE)。本项目仅用于已获得明确授权的安全测试。
