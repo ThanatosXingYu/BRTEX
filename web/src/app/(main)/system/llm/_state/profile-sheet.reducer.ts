@@ -18,9 +18,11 @@ export function profileAffinityModes(
   };
 }
 
-// LLM profile formats. The default in the create form is "anthropic"; "ollama" is the
-// keyless local-server format (base URL defaults to http://127.0.0.1:11434/v1).
-export type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama" | "bedrock-gateway";
+// BRTEX exposes the OpenAI Responses API first, then Chat Completions, then
+// Anthropic. Other wire formats remain backend-compatible but are not offered
+// by the profile editor.
+export type ProfileFormat = "openai-responses" | "openai" | "anthropic";
+export const DEFAULT_PROFILE_FORMAT: ProfileFormat = "openai-responses";
 
 export type ProfileForm = {
   name: string;
@@ -55,8 +57,6 @@ export type ProfileForm = {
   sessionHeaderKey: string;
   /** Custom User-Agent; empty = keep the default UA. */
   userAgent: string;
-  customHeaders: string;
-  clearCustomHeaders: boolean;
   /** Retry override for this profile; all 0 = follow the global. */
   retry: LLMRetryOverride;
 };
@@ -82,12 +82,8 @@ export type ProfileSheetAction =
   | { type: "opened"; form: ProfileForm; keyHint: string }
   | {
       type: "formFieldChanged";
-      patch: Partial<Omit<ProfileForm, "customHeaders" | "clearCustomHeaders">>;
+      patch: Partial<ProfileForm>;
     }
-  /** Typing new headers cancels "clear saved headers". */
-  | { type: "customHeadersChanged"; customHeaders: string }
-  /** Ticking "clear saved headers" empties the typed headers. */
-  | { type: "clearCustomHeadersChanged"; clear: boolean }
   | { type: "modelsLoadStarted" }
   | { type: "modelsLoaded"; models: string[] }
   | { type: "modelsOpenChanged"; open: boolean }
@@ -110,12 +106,6 @@ export function profileSheetReducer(state: ProfileSheetState, action: ProfileShe
       return { ...state, form: action.form, keyHint: action.keyHint, models: CLOSED_PICKER };
     case "formFieldChanged":
       return { ...state, form: { ...state.form, ...action.patch } };
-    case "customHeadersChanged":
-      return { ...state, form: { ...state.form, customHeaders: action.customHeaders, clearCustomHeaders: false } };
-    case "clearCustomHeadersChanged": {
-      const customHeaders = action.clear ? "" : state.form.customHeaders;
-      return { ...state, form: { ...state.form, clearCustomHeaders: action.clear, customHeaders } };
-    }
     case "modelsLoadStarted":
       return {
         ...state,

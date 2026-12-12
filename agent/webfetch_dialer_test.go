@@ -162,7 +162,7 @@ func runAgentKind(t *testing.T, kind string, f hookReachFixture, ctx context.Con
 
 // Each agent kind that carries WebFetch reaches a pinned name at its pinned
 // address, and once the name answers another address it connects nowhere and
-// asks. The auto orchestration agent carries no WebFetch; mainagent keeps it.
+// asks. Auto and mainagent also keep WebFetch for direct inspection.
 func TestWebFetchDialerWiredOnEveryAgentKind(t *testing.T) {
 	for _, kind := range []string{"worker", "planner", "pentest", "chat"} {
 		t.Run(kind, func(t *testing.T) {

@@ -22,11 +22,10 @@ import (
 // ChatAgent is the generic, task-independent conversational runner behind the chat
 // page. It generalizes MainAgent.Chat: any agent (built-in OR a custom one, by
 // key) can be chatted with, multi-turn history resumed from the transcript.
-// Execution chat agents (solo pentest, custom assistants) start with the SDK
-// DefaultTools (Bash/Read/Write/Edit/LS/Glob/Grep) plus WebFetch and visible
-// skills/MCP. Orchestration chat agents (auto) get no DefaultTools and no
-// WebFetch — only their bound orchestration/platform/domain tools. NO pentest
-// graph/task context is injected (that stays exclusive to MainAgent).
+// Every chat agent starts with the SDK DefaultTools (Bash/Read/Write/Edit/LS/
+// Glob/Grep) plus WebFetch. Auto additionally keeps its orchestration/platform
+// tools, so it can dispatch work or perform a simple command directly. NO
+// pentest graph/task context is injected (that stays exclusive to MainAgent).
 type ChatAgent struct {
 	prov           llm.Provider
 	model          string
@@ -86,13 +85,6 @@ func chatWorkDirSpec(workDir string) string {
 	return "\n\n**File output rules**: whenever you need to write a file, write it to the working directory " + workDir + " (this is the default CWD — relative paths land here, and you may also use this absolute path) — do not write to /tmp or other absolute paths."
 }
 
-// isOrchestrationChatAgent reports whether a chat agent key is a pure
-// orchestrator that dispatches work through platform/task tools instead of
-// running shell, file, or HTTP tools itself.
-func isOrchestrationChatAgent(agentKey string) bool {
-	return agentKey == "auto"
-}
-
 // chatSystem renders the DB-managed prompt body for agentKey. Custom agents have
 // no per-key in-code default, so DefaultAssistantPrompt is the render fallback.
 // Every chat agent, built-in or custom, can read target-derived content (via
@@ -102,29 +94,21 @@ func isOrchestrationChatAgent(agentKey string) bool {
 func chatSystem(agentKey, dataDir, workDir string) string {
 	body := renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()})
 	body += untrustedContentTail(body)
-	if isOrchestrationChatAgent(agentKey) {
-		return body
-	}
 	return body + chatWorkDirSpec(workDir) + noiseProfileBlock()
 }
 
 // chatBaseTools returns the built-in base tool set for a chat agent before
-// AugmentTools runs. Orchestration agents (auto) get no SDK DefaultTools so they
-// dispatch via platform/task tools instead of executing commands themselves.
-func chatBaseTools(agentKey, workDir string) []actool.CoreTool {
-	if isOrchestrationChatAgent(agentKey) {
-		return nil
-	}
+// AugmentTools runs. Auto keeps its orchestration tools and also gets the direct
+// shell/file execution set.
+func chatBaseTools(workDir string) []actool.CoreTool {
 	return defaultTools(workDir) // file tools confined to sessionWorkDir (filetools.go)
 }
 
 // assembleChatTools builds the final tool list for a chat agent run.
 func assembleChatTools(ctx context.Context, agentKey, workDir, proxyAddr, proxyCACert string) ([]actool.CoreTool, DeferredInfo, func()) {
-	base := chatBaseTools(agentKey, workDir)
+	base := chatBaseTools(workDir)
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
-	if !isOrchestrationChatAgent(agentKey) {
-		tools = withWebFetch(ctx, tools, proxyAddr, proxyCACert) // WebFetch: routed through the recording proxy for tracing; loads the proxy CA to verify MITM-resigned HTTPS certificates; every redirect hop is gated
-	}
+	tools = withWebFetch(ctx, tools, proxyAddr, proxyCACert) // WebFetch: routed through the recording proxy for tracing; loads the proxy CA to verify MITM-resigned HTTPS certificates; every redirect hop is gated
 	return tools, def, cleanup
 }
 
@@ -205,17 +189,13 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	makeRunDir(c.workDir, sessionWorkDir)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
 
-	// Execution chat agents start with DefaultTools + WebFetch; orchestration
-	// agents (auto) receive only the orchestration/domain tools wired by
-	// AugmentTools / ToolResolve.
+	// Chat agents start with DefaultTools + WebFetch; Auto also receives the
+	// orchestration/domain tools wired by AugmentTools / ToolResolve.
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
 	tools, def, cleanup := assembleChatTools(ctx, agentKey, c.workDir, c.proxyAddr, c.proxyCACert)
 	defer cleanup()
 
-	var bashEnv []string
-	if !isOrchestrationChatAgent(agentKey) {
-		bashEnv = proxyEnv(c.proxyAddr, c.proxyCACert) // Bash subcommands go through the proxy + trust the CA by default
-	}
+	bashEnv := proxyEnv(c.proxyAddr, c.proxyCACert) // Bash subcommands go through the proxy + trust the CA by default
 
 	systemPrompt := chatSystem(agentKey, c.workDir, sessionWorkDir)
 	if info, ok := SandboxRunInfoFromContext(ctx); ok && strings.HasPrefix(info.TaskID, "retest-") {

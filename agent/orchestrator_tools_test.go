@@ -70,8 +70,9 @@ func toolNameSet(tools []actool.CoreTool) map[string]bool {
 	return out
 }
 
-// TestAgentToolBoundaries covers the BRTEX split: auto remains orchestration
-// only, while mainagent keeps its historical direct shell/file/WebFetch path.
+// TestAgentToolBoundaries verifies that Auto keeps orchestration while also
+// gaining direct execution, and that MainAgent keeps its shell/file/WebFetch
+// path.
 func TestAgentToolBoundaries(t *testing.T) {
 	oldAug, oldRes := ToolAugment(), ToolResolve()
 	t.Cleanup(func() {
@@ -93,23 +94,20 @@ func TestAgentToolBoundaries(t *testing.T) {
 	})
 
 	workDir := t.TempDir()
-	forbiddenForAuto := []string{"Bash", "Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep", "WebFetch", "Skill"}
 
-	t.Run("auto chat gets orchestration tools only", func(t *testing.T) {
+	t.Run("auto chat gets orchestration and execution tools", func(t *testing.T) {
 		prov := &captureToolNamesProvider{}
 		c := NewChatAgent(prov, "test-model", workDir, nil, 100000)
 		if _, err := c.Chat(t.Context(), "auto", "conv-auto-544", "recon https://example.com", 1, 0, false, nil); err != nil {
 			t.Fatal(err)
 		}
 		got := prov.seen()
-		for _, want := range []string{"spawn_task", "add_task_hint", "set_goals", "set_constraints", "list_tasks"} {
+		for _, want := range []string{
+			"spawn_task", "add_task_hint", "set_goals", "set_constraints", "list_tasks",
+			"Bash", "Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep", "WebFetch",
+		} {
 			if !got[want] {
-				t.Errorf("auto missing orchestration tool %q (got: %v)", want, got)
-			}
-		}
-		for _, bad := range forbiddenForAuto {
-			if got[bad] {
-				t.Errorf("auto must not have execution tool %q", bad)
+				t.Errorf("auto missing tool %q (got: %v)", want, got)
 			}
 		}
 	})
@@ -231,7 +229,10 @@ func TestAutoBuiltinSeedsAndPromptContract(t *testing.T) {
 	}
 
 	autoPrompt := BuiltinPromptSeeds()["auto"]
-	for _, want := range []string{"spawn_task", "seed_first_intent=true", "add_task_hint", "set_goals", "set_constraints"} {
+	for _, want := range []string{
+		"spawn_task", "seed_first_intent=true", "add_task_hint", "set_goals", "set_constraints",
+		"Bash", "WebFetch", "directly run simple shell",
+	} {
 		if !strings.Contains(autoPrompt, want) {
 			t.Errorf("autoDefaultTmpl missing %q", want)
 		}

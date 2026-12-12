@@ -1096,6 +1096,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/llm/retry-policy", perm.Authenticated, s.pgGetLLMRetryPolicy)
 	s.handle(mux, "POST /api/llm/retry-policy", perm.Authenticated, s.pgSaveLLMRetryPolicy)
 	s.handle(mux, "GET /api/llm/pool", perm.Authenticated, s.pgLLMPoolStatus)
+	s.handle(mux, "POST /api/llm/pool/order", perm.Authenticated, s.pgLLMPoolOrder)
 	s.handle(mux, "POST /api/llm/pool/reset", perm.Authenticated, s.pgLLMPoolReset)
 	s.handle(mux, "POST /api/llm/models", perm.Authenticated, s.pgListModels)
 
@@ -4085,9 +4086,10 @@ func (s *Server) getTrafficBlob(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// getSettings returns the runtime app settings the UI toggles. The Brave API key
-// is returned as a boolean presence flag (brave_key_set), never the value itself,
-// so the UI can show "configured" without echoing the secret back.
+// getSettings returns the runtime app settings the UI toggles. API keys are
+// returned only as presence flags. The dedicated search proxy and global proxy
+// are returned in clear to the authenticated settings UI so they remain editable
+// after save.
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.settingsPayload())
 }
@@ -4112,9 +4114,9 @@ func (s *Server) settingsPayload() map[string]any {
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
 		"keenable_key_set":         strings.TrimSpace(keenableKey) != "",
-		"web_search_proxy":         maskedSecret(proxy), // proxies may carry user:pass: masked when set, "" = direct
+		"web_search_proxy":         proxy, // dedicated search proxy; "" = direct
 		"web_search_proxy_set":     proxy != "",
-		"global_proxy":             maskedSecret(globalProxy), // global egress proxy, masked when set, "" = direct
+		"global_proxy":             globalProxy, // global egress proxy; "" = direct
 		"global_proxy_set":         globalProxy != "",
 		"global_proxy_pool_entry":  poolEntry,                   // {id,label} of the active pool entry, null when set by hand or direct
 		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)

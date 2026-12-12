@@ -2423,6 +2423,41 @@ func (s *Server) pgLLMPoolStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.llmPoolStatus())
 }
 
+// pgLLMPoolOrder atomically updates failover participation and priority without
+// rewriting any provider secret or route field.
+func (s *Server) pgLLMPoolOrder(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var body struct {
+		Entries []struct {
+			ID          int64 `json:"id"`
+			Priority    int   `json:"priority"`
+			PoolExclude bool  `json:"pool_exclude"`
+		} `json:"entries"`
+	}
+	if err := decode(w, r, &body); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	entries := make([]db.LLMPoolOrderEntry, 0, len(body.Entries))
+	for _, entry := range body.Entries {
+		entries = append(entries, db.LLMPoolOrderEntry{
+			ID: entry.ID, Priority: entry.Priority, PoolExclude: entry.PoolExclude,
+		})
+	}
+	if err := pg.UpdateLLMPoolOrder(entries); err != nil {
+		if errors.Is(err, db.ErrLLMPoolOrderMismatch) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, s.llmPoolStatus())
+}
+
 // pgLLMPoolReset clears a tripped profile's circuit breaker so the next call
 // tries it again immediately ("recover now"). id=0 clears every profile.
 func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {

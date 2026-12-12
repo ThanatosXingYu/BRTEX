@@ -98,7 +98,7 @@ func TestSetupTokenStaysOutOfLogSink(t *testing.T) {
 	}
 }
 
-// A global proxy with user:password is a secret (GET /api/settings masks it).
+// A global proxy with user:password must never leak into logs.
 // Setting it must not put the password into the log sink, the /api/logs and
 // /api/logs/history output, the browser MCP row, or the MCP listing.
 func TestGlobalProxyCredentialsStayOutOfLogsAndMCPRow(t *testing.T) {

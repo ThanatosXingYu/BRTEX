@@ -3,6 +3,8 @@
 import * as React from "react";
 
 import {
+  ChevronDownIcon,
+  ChevronUpIcon,
   Loader2Icon,
   PlugZapIcon,
   PlusIcon,
@@ -42,8 +44,10 @@ import { cn } from "@/lib/utils";
 import { CachePolicyPreview } from "./_components/cache-policy-preview";
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 import { initialLLMPageState, llmPageReducer } from "./_state/llm-page.reducer";
+import { movePoolMember, poolOrderEntries, setPoolParticipation } from "./_state/pool-order";
 import {
   createProfileSheetState,
+  DEFAULT_PROFILE_FORMAT,
   type ProfileForm,
   type ProfileFormat,
   profileAffinityModes,
@@ -81,9 +85,7 @@ const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
   "openai-responses": t(
     "Only selectable for the openai format. The Responses API's field name is fixed as max_output_tokens.",
   ),
-  ollama: t("Only selectable for the openai format. Ollama's field name is fixed as max_tokens."),
 };
-const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: t("Not sent (default)") },
   { value: "low", label: "low" },
@@ -99,12 +101,12 @@ function cooldownText(secs: number) {
   return t("{n}min", { n: Math.ceil(secs / 60) });
 }
 
-// The "healthy or not" badge a profile shows on its card. A profile without a Key cannot send any request at all — say that before the breaker;
-// the exception is Ollama, a keyless local server that IS callable without a key. The other states come from the pool's breaker
-// records (with polling off no new records appear, so "healthy" = no known failure).
+// The "healthy or not" badge a profile shows on its card. A profile without a
+// key cannot send any request at all. Other states come from the pool's breaker
+// records (with polling off no new records appear, so "healthy" = no failure).
 type Health = { label: string; cls: string; hint?: string };
 function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
-  if (!p.api_key_hint && p.format !== "ollama") {
+  if (!p.api_key_hint) {
     return {
       label: t("No Key configured"),
       cls: "border-muted-foreground/40 text-muted-foreground",
@@ -187,6 +189,20 @@ function PoolSheet({
   const inChain = chain.filter((m) => m.active || !m.excluded);
   const tripped = chain.filter((m) => m.state === "tripped");
 
+  async function persistOrder(next: LLMPoolMember[]) {
+    if (busy || next === chain) return;
+    setBusy(true);
+    try {
+      await api.updateLLMPoolOrder(poolOrderEntries(next));
+      await onReload();
+      toast.success(t("Fallback settings updated"));
+    } catch (e) {
+      toast.error(t("Failed to apply settings: {error}", { error: (e as Error).message }));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="flex flex-col gap-0 p-0 data-[side=right]:sm:max-w-lg">
@@ -252,14 +268,13 @@ function PoolSheet({
                 {inChain.length < 2 && (
                   <p className="text-muted-foreground text-xs">
                     {t(
-                      "Only {count} usable profile(s) right now, so the pool has no effect — at least 2 usable profiles (API Key set, or Ollama) with pool participation are required.",
+                      "Only {count} usable profile(s) right now, so the pool has no effect — at least 2 profiles with an API key and pool participation are required.",
                       { count: inChain.length },
                     )}
                   </p>
                 )}
-                {chain.map((m) => {
+                {chain.map((m, index) => {
                   const excluded = m.excluded && !m.active;
-                  const order = excluded ? null : inChain.findIndex((x) => x.profile_id === m.profile_id) + 1;
                   return (
                     <div
                       key={m.profile_id}
@@ -271,7 +286,7 @@ function PoolSheet({
                     >
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                         <span className="w-5 shrink-0 text-center font-mono text-muted-foreground text-xs">
-                          {order ?? "—"}
+                          {index + 1}
                         </span>
                         <span className="font-medium">{m.name}</span>
                         {m.active && (
@@ -281,6 +296,34 @@ function PoolSheet({
                         )}
                         {excluded && <Badge variant="outline">{t("Excluded from pool")}</Badge>}
                         <div className="ml-auto flex items-center gap-2">
+                          <Switch
+                            checked={!excluded}
+                            disabled={busy || m.active}
+                            onCheckedChange={(participate) =>
+                              void persistOrder(setPoolParticipation(chain, m.profile_id, participate))
+                            }
+                            aria-label={`${t("Pool order")}: ${m.name}`}
+                          />
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="size-7"
+                            disabled={busy || m.active || index <= 1}
+                            onClick={() => void persistOrder(movePoolMember(chain, m.profile_id, -1))}
+                            aria-label={`${t("Pool order")}: ${m.name}`}
+                          >
+                            <ChevronUpIcon className="size-3.5" />
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="size-7"
+                            disabled={busy || m.active || index === chain.length - 1}
+                            onClick={() => void persistOrder(movePoolMember(chain, m.profile_id, 1))}
+                            aria-label={`${t("Pool order")}: ${m.name}`}
+                          >
+                            <ChevronDownIcon className="size-3.5" />
+                          </Button>
                           {m.state === "tripped" && m.cooldown_secs > 0 && (
                             <span className="text-muted-foreground text-xs">
                               {t("Cooldown {time}", { time: cooldownText(m.cooldown_secs) })}
@@ -345,12 +388,9 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
   return {
     name: profile?.name ?? "",
     format:
-      profile?.format === "openai" ||
-      profile?.format === "openai-responses" ||
-      profile?.format === "ollama" ||
-      profile?.format === "bedrock-gateway"
+      profile?.format === "openai" || profile?.format === "openai-responses" || profile?.format === "anthropic"
         ? profile.format
-        : "anthropic",
+        : DEFAULT_PROFILE_FORMAT,
     // UI-only preset, never stored: re-derived from the saved base URL when a profile reopens.
     compatPreset: openAICompatiblePresetSelected(profile?.format, profile?.base_url),
     model: profile?.model ?? "",
@@ -376,8 +416,6 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
     ...profileAffinityModes(profile),
     sessionHeaderKey: profile?.session_header_key ?? "",
     userAgent: profile?.user_agent ?? "",
-    customHeaders: "",
-    clearCustomHeaders: false,
     retry: profile?.retry ?? ZERO_OVERRIDE,
   };
 }
@@ -422,16 +460,13 @@ function ProfileSheet({
     promptCacheKeyMode,
     sessionHeaderKey,
     userAgent,
-    customHeaders,
-    clearCustomHeaders,
     retry,
   } = form;
   const { items: models, open: modelsOpen, query: modelQuery } = state.models;
   const testing = state.requests.test.pending;
   const saving = state.requests.save.pending;
   const loadingModels = state.requests.models.pending;
-  const setField = (patch: Partial<Omit<ProfileForm, "customHeaders" | "clearCustomHeaders">>) =>
-    dispatch({ type: "formFieldChanged", patch });
+  const setField = (patch: Partial<ProfileForm>) => dispatch({ type: "formFieldChanged", patch });
 
   // Every time it opens, the form is re-filled from the passed-in profile (reset to defaults when creating). Closing and reopening
   // the drawer is a clean start, leaving no leftovers from the previous profile.
@@ -486,7 +521,7 @@ function ProfileSheet({
         streaming,
         sessionHeaderKey.trim(),
         userAgent.trim(),
-        customHeaders,
+        "",
         // Test with the output-cap key the profile would actually send (OpenAI reasoning models reject max_tokens).
         format === "openai" ? toStore(maxTokensField) : "",
         {
@@ -561,8 +596,6 @@ function ProfileSheet({
         max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
         session_header_key: sessionHeaderKey.trim(),
         user_agent: userAgent.trim(),
-        custom_headers: format === "bedrock-gateway" ? customHeaders : "",
-        clear_custom_headers: clearCustomHeaders,
         session_header_mode: sessionHeaderMode,
         session_recovery_mode: sessionRecoveryMode,
         prompt_cache_key_mode: promptCacheKeyMode,
@@ -584,17 +617,9 @@ function ProfileSheet({
   }
 
   let keyPlaceholder = "sk-…";
-  let keyLabel = "API Key";
+  const keyLabel = "API Key";
   let basePlaceholder = "https://api.openai.com/v1";
-  if (format === "ollama") {
-    keyPlaceholder = t("optional — a local Ollama server runs keyless");
-    keyLabel = t("API Key (optional for Ollama)");
-    basePlaceholder = OLLAMA_DEFAULT_BASE_URL;
-  } else if (format === "bedrock-gateway") {
-    keyLabel = "Bearer token";
-    basePlaceholder = "https://gateway.example.com/bedrock";
-    if (keyHint) keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
-  } else if (keyHint) {
+  if (keyHint) {
     keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
   }
   if (compatPreset) {
@@ -651,12 +676,10 @@ function ProfileSheet({
                   <SelectValue placeholder={t("Select a format")} />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="anthropic">Anthropic</SelectItem>
-                  <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
                   <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
+                  <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
                   <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
-                  <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
-                  <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
+                  <SelectItem value="anthropic">Anthropic</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -668,7 +691,7 @@ function ProfileSheet({
               <Input
                 id="p-model"
                 className="font-mono"
-                placeholder={format === "ollama" ? "llama3.2" : "claude-opus-4-8"}
+                placeholder="gpt-5.2"
                 value={model}
                 onChange={(e) => setField({ model: e.target.value })}
               />
@@ -681,7 +704,7 @@ function ProfileSheet({
                     variant="outline"
                     size="icon"
                     className="shrink-0"
-                    disabled={loadingModels || format === "bedrock-gateway"}
+                    disabled={loadingModels}
                     onClick={loadModels}
                     title={t("Load available models from the API")}
                   >
@@ -726,9 +749,7 @@ function ProfileSheet({
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-base-url">
-              {format === "bedrock-gateway" ? "Gateway base URL (required)" : t("Base URL (optional)")}
-            </Label>
+            <Label htmlFor="p-base-url">{t("Base URL (optional)")}</Label>
             <Input
               id="p-base-url"
               className="font-mono"
@@ -744,34 +765,6 @@ function ProfileSheet({
               </p>
             )}
           </div>
-
-          {format === "bedrock-gateway" && (
-            <div className="grid gap-2">
-              <Label htmlFor="p-custom-headers">Custom gateway headers (optional)</Label>
-              <textarea
-                id="p-custom-headers"
-                className="min-h-20 w-full rounded-md border bg-background px-3 py-2 font-mono text-sm"
-                placeholder="X-Example-Route: demo"
-                value={customHeaders}
-                onChange={(e) => dispatch({ type: "customHeadersChanged", customHeaders: e.target.value })}
-                spellCheck={false}
-              />
-              <p className="text-muted-foreground text-xs">
-                One Name: Value per line. Values are encrypted and cannot be viewed after saving. Leave blank to keep
-                saved headers.
-              </p>
-              {profile?.custom_headers_set && (
-                <label className="flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={clearCustomHeaders}
-                    onChange={(e) => dispatch({ type: "clearCustomHeadersChanged", clear: e.target.checked })}
-                  />
-                  Clear saved custom headers
-                </label>
-              )}
-            </div>
-          )}
 
           <div className="grid gap-2">
             <Label htmlFor="p-proxy">{t("Proxy (optional)")}</Label>
@@ -850,7 +843,7 @@ function ProfileSheet({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="auto">{t("Automatic")}</SelectItem>
-                <SelectItem value="session" disabled={format === "anthropic" || format === "bedrock-gateway"}>
+                <SelectItem value="session" disabled={format === "anthropic"}>
                   {t("Use session key")}
                 </SelectItem>
                 <SelectItem value="off">{t("Off")}</SelectItem>

@@ -185,6 +185,76 @@ ORDER BY is_default DESC, priority DESC, id ASC`)
 	return out, rows.Err()
 }
 
+// LLMPoolOrderEntry is one profile's position and participation in the LLM
+// failover chain. It deliberately carries no provider-routing fields.
+type LLMPoolOrderEntry struct {
+	ID          int64
+	Priority    int
+	PoolExclude bool
+}
+
+// ErrLLMPoolOrderMismatch rejects a partial or contradictory ordering request.
+var ErrLLMPoolOrderMismatch = errors.New("LLM pool order must contain every profile exactly once, with the active profile first and included")
+
+// UpdateLLMPoolOrder atomically rewrites priority and pool participation for
+// every profile. Keeping this separate from SaveProfile avoids re-validating or
+// rewriting API keys, proxies, headers and protocol settings just to reorder the
+// failover chain.
+func (d *DB) UpdateLLMPoolOrder(entries []LLMPoolOrderEntry) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT id, is_default FROM llm_profiles ORDER BY id FOR UPDATE`)
+	if err != nil {
+		return err
+	}
+	activeID := int64(0)
+	known := make(map[int64]bool)
+	for rows.Next() {
+		var id int64
+		var active bool
+		if err := rows.Scan(&id, &active); err != nil {
+			rows.Close()
+			return err
+		}
+		known[id] = true
+		if active {
+			activeID = id
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(entries) != len(known) {
+		return ErrLLMPoolOrderMismatch
+	}
+	seen := make(map[int64]bool, len(entries))
+	for i, entry := range entries {
+		if !known[entry.ID] || seen[entry.ID] {
+			return ErrLLMPoolOrderMismatch
+		}
+		seen[entry.ID] = true
+		if entry.ID == activeID && (entry.PoolExclude || i != 0) {
+			return ErrLLMPoolOrderMismatch
+		}
+	}
+	if activeID != 0 && (len(entries) == 0 || entries[0].ID != activeID) {
+		return ErrLLMPoolOrderMismatch
+	}
+	for _, entry := range entries {
+		if _, err := tx.Exec(`UPDATE llm_profiles SET priority=$1, pool_exclude=$2 WHERE id=$3`,
+			entry.Priority, entry.PoolExclude, entry.ID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	{

@@ -1,10 +1,15 @@
-import { createProfileSheetState, profileAffinityModes, profileSheetReducer } from "./profile-sheet.reducer.ts";
+import {
+  createProfileSheetState,
+  DEFAULT_PROFILE_FORMAT,
+  profileAffinityModes,
+  profileSheetReducer,
+} from "./profile-sheet.reducer.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
 const form = {
   name: "",
-  format: "anthropic",
+  format: DEFAULT_PROFILE_FORMAT,
   model: "",
   baseUrl: "",
   proxy: "",
@@ -22,30 +27,13 @@ const form = {
   ...profileAffinityModes(),
   sessionHeaderKey: "",
   userAgent: "",
-  customHeaders: "",
-  clearCustomHeaders: false,
   retry: {},
 };
 const initial = createProfileSheetState(form, "");
 const reduce = (actions, state = initial) => actions.reduce(profileSheetReducer, state);
 
-test("custom headers: typing cancels clear; ticking clear empties the typed headers", () => {
-  const cleared = reduce([
-    { type: "customHeadersChanged", customHeaders: "A: b" },
-    { type: "clearCustomHeadersChanged", clear: true },
-  ]);
-  assert.equal(cleared.form.customHeaders, "");
-  assert.equal(cleared.form.clearCustomHeaders, true);
-  const typed = reduce([{ type: "customHeadersChanged", customHeaders: "C: d" }], cleared);
-  assert.equal(typed.form.clearCustomHeaders, false);
-  const unticked = reduce(
-    [
-      { type: "customHeadersChanged", customHeaders: "E: f" },
-      { type: "clearCustomHeadersChanged", clear: false },
-    ],
-    cleared,
-  );
-  assert.equal(unticked.form.customHeaders, "E: f");
+test("new profiles default to the OpenAI Responses API", () => {
+  assert.equal(DEFAULT_PROFILE_FORMAT, "openai-responses");
 });
 
 test("model picker: loading clears the list and filter, closing clears the filter, picking sets the model", () => {

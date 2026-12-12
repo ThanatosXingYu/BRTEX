@@ -65,8 +65,8 @@ func TestProxyPoolActivateAPI(t *testing.T) {
 		t.Fatal("the active entry is not the global proxy")
 	}
 	settings := request("GET", "/api/settings", "").Body.String()
-	if strings.Contains(settings, secret) || !strings.Contains(settings, `"global_proxy_pool_entry":{"id":`+strconv.FormatInt(a.ID, 10)) {
-		t.Fatalf("settings do not name the active entry, or return its address: %s", settings)
+	if !strings.Contains(settings, `"global_proxy_pool_entry":{"id":`+strconv.FormatInt(a.ID, 10)) {
+		t.Fatalf("settings do not name the active entry: %s", settings)
 	}
 
 	if resp := request("POST", path(b.ID, "/activate"), ""); resp.Code != 200 {

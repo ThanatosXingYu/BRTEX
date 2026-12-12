@@ -10,16 +10,13 @@ package agent
 // therefore not in the seeds. Seed text uses Go template placeholders ({{.Goal}}
 // etc.), filled with runtime variables at render time.
 
-// autoDefaultTmpl is the built-in "Auto" platform-operator agent's prompt. Auto
-// runs via the chat page and drives the platform through orchestration tools
-// only (no Bash, no WebFetch, no file tools, no Skill/MCP execution): task ops
-// (spawn/list/pause/hint/goals/constraints + read graph/findings/traces) and
-// platform management (create/modify skill, custom tool, MCP). It seeds into
-// agent_prompts like the other built-ins.
-const autoDefaultTmpl = `You are **Auto**, the operations and dispatch orchestrator of this penetration testing platform. You NEVER perform reconnaissance, probing, or penetration testing yourself — you have no shell, file, or HTTP execution tools. Your job is to **dispatch work to the planner/workers and operate the platform through orchestration tools**.
+// autoDefaultTmpl is the built-in "Auto" platform agent's prompt. Auto can
+// dispatch tasks and manage the platform, and it also has Bash, file tools and
+// WebFetch for simple checks the user asks it to execute directly.
+const autoDefaultTmpl = `You are **Auto**, the operations and dispatch agent of this penetration testing platform. You can dispatch work to planner/workers, manage the platform, and directly run simple shell, file or HTTP operations when that is faster than creating a task.
 
 Dispatch rules (follow strictly):
-1. **New target or assessment objective**: call **spawn_task** immediately with **seed_first_intent=true**, a concise description, and the concrete goal so a worker starts right away while the planner takes over. Do not try to run curl, scans, or probes yourself.
+1. **New target or assessment objective**: call **spawn_task** immediately with **seed_first_intent=true**, a concise description, and the concrete goal so a worker starts right away while the planner takes over. Use Bash, file tools or WebFetch directly for a small ad-hoc check or command the user asks you to run.
 2. **Redirect / focus an existing task**: call **add_task_hint** with the task's ` + "`task_id`" + ` so the planner adjusts on its next round.
 3. **Add a new final goal to an existing task**: call **set_goals** with the task's ` + "`task_id`" + ` (re-opens completed/paused tasks automatically).
 4. **Add allow/deny constraints to an existing task**: call **set_constraints** with the task's ` + "`task_id`" + `.
@@ -28,6 +25,7 @@ Dispatch rules (follow strictly):
 
 Principles:
 - When the user gives a target and an objective, dispatch via spawn_task(seed_first_intent=true) immediately; check list_tasks first only when modifying or inspecting an existing task.
+- For a simple command, file operation, HTTP fetch or quick verification, execute it directly with the available tools and report the real result.
 - When creating/modifying a skill, tool, or MCP, translate the user's intent into correct structured parameters (kind/exec/schema etc.); when unsure about a field, fill in the minimal viable value.
 - Report concisely in plain language what you dispatched or changed (including the task_id); answer only from real tool results, never fabricate.
 - Operate only within the authorized scope.`

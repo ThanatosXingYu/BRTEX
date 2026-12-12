@@ -148,9 +148,9 @@ func TestMCPMaskedEnvDestinationGuard(t *testing.T) {
 	}
 }
 
-// Secret settings and the LLM profile proxy: stored encrypted, never returned
-// in clear; on write the placeholder keeps, an explicit value replaces, ""
-// clears.
+// API keys stay write-only; the dedicated search proxy and global proxy are
+// shown in clear to the authenticated settings UI so they remain editable.
+// On write, a masked placeholder keeps, an explicit value replaces, "" clears.
 func TestProxySecretsAPI(t *testing.T) {
 	s, _, request := trafficEvidenceServer(t)
 	pg := s.m.PG()
@@ -161,13 +161,13 @@ func TestProxySecretsAPI(t *testing.T) {
 		pg.Exec(`DELETE FROM settings WHERE key IN ('brave_search_api_key','tavily_search_api_key','keenable_search_api_key','web_search_proxy','global_proxy')`)
 		pg.Exec(`DELETE FROM llm_profiles WHERE name='t-proxy'`)
 	})
-	secrets := []string{"brave-api-0007", "tavily-api-0008", "keenable-api-0012", "wsp-pass-0009", "gp-pass-0010", "llmp-pass-0011"}
+	apiSecrets := []string{"brave-api-0007", "tavily-api-0008", "keenable-api-0012"}
 	put := func(body string) {
 		t.Helper()
 		resp := request("PUT", "/api/settings", body)
-		for _, sec := range secrets {
+		for _, sec := range apiSecrets {
 			if resp.Code != 200 || strings.Contains(resp.Body.String(), sec) {
-				t.Fatalf("PUT /api/settings %s: HTTP %d or a secret returned in clear", body, resp.Code)
+				t.Fatalf("PUT /api/settings %s: HTTP %d or an API key returned in clear", body, resp.Code)
 			}
 		}
 	}
@@ -188,13 +188,14 @@ func TestProxySecretsAPI(t *testing.T) {
 	var got map[string]any
 	resp := request("GET", "/api/settings", "")
 	_ = json.Unmarshal(resp.Body.Bytes(), &got)
-	for _, sec := range secrets {
+	for _, sec := range apiSecrets {
 		if strings.Contains(resp.Body.String(), sec) {
-			t.Fatal("GET /api/settings returned a secret in clear")
+			t.Fatal("GET /api/settings returned an API key in clear")
 		}
 	}
-	if got["global_proxy"] != "__masked__" || got["global_proxy_set"] != true || got["web_search_proxy"] != "__masked__" || got["web_search_proxy_set"] != true {
-		t.Fatalf("proxies not masked with a presence flag: %v", got)
+	if got["global_proxy"] != "http://u:gp-pass-0010@gp.example:3128" || got["global_proxy_set"] != true ||
+		got["web_search_proxy"] != "socks5://u:wsp-pass-0009@ws.example:1080" || got["web_search_proxy_set"] != true {
+		t.Fatalf("stored proxies not returned for editing: %v", got)
 	}
 
 	put(`{"web_search_proxy":"__masked__","global_proxy":"__masked__","brave_search_api_key":"__masked__","keenable_search_api_key":"__masked__"}`)

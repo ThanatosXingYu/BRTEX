@@ -95,29 +95,6 @@ func TestProductionSessionsOfferNoBackgroundTaskTools(t *testing.T) {
 		assertNoBackgroundTaskTools(t, prov)
 	})
 
-	// Auto's base list is nil. Norma reads a nil list as "install my own
-	// unconfined file and shell tools", so none of those may appear either.
-	t.Run("chat orchestration agent", func(t *testing.T) {
-		// With finding-traffic binding on, the finding workflow keeps Auto's list
-		// nil (with it off, it copies the list into a new empty slice), so this is
-		// the setting under which a nil list reaches the session.
-		oldBinding := FindingTrafficBindingEnabled()
-		t.Cleanup(func() { SetFindingTrafficBindingEnabled(oldBinding) })
-		SetFindingTrafficBindingEnabled(func() bool { return true })
-		prov := &captureToolNamesProvider{}
-		c := NewChatAgent(prov, "test-model", workDir, nil, 100000)
-		if _, err := c.Chat(t.Context(), "auto", "conv-bgtools-auto", "hello", 1, 0, false, nil); err != nil {
-			t.Fatal(err)
-		}
-		assertNoBackgroundTaskTools(t, prov)
-		got := prov.seen()
-		for _, name := range []string{"Bash", "Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep"} {
-			if got[name] {
-				t.Errorf("auto was offered Norma's default tool %s", name)
-			}
-		}
-	})
-
 	t.Run("goal decomposition", func(t *testing.T) {
 		prov := &captureToolNamesProvider{}
 		// The fixture answers in plain text, so the decomposer reports a contract
@@ -182,37 +159,6 @@ func TestProductionSessionsOfferNoBackgroundTaskTools(t *testing.T) {
 			t.Fatalf("nil tool list offered %v, want no tools", got)
 		}
 	})
-}
-
-// Without the sandbox, a session that has no Bash must still not gain a shell
-// through Norma's background-task tools. The planner is excluded because it
-// does have Bash, and then the task manager is needed for pause and background
-// runs.
-func TestSessionsWithoutBashOfferNoBackgroundTaskTools(t *testing.T) {
-	requireSandboxOffForTest(t)
-	workDir := t.TempDir()
-
-	t.Run("chat orchestration agent", func(t *testing.T) {
-		// With finding-traffic binding on, the finding workflow keeps Auto's list
-		// nil (with it off, it copies the list into a new empty slice), so this is
-		// the setting under which a nil list reaches the session.
-		oldBinding := FindingTrafficBindingEnabled()
-		t.Cleanup(func() { SetFindingTrafficBindingEnabled(oldBinding) })
-		SetFindingTrafficBindingEnabled(func() bool { return true })
-		prov := &captureToolNamesProvider{}
-		c := NewChatAgent(prov, "test-model", workDir, nil, 100000)
-		if _, err := c.Chat(t.Context(), "auto", "conv-bgtools-auto-off", "hello", 1, 0, false, nil); err != nil {
-			t.Fatal(err)
-		}
-		assertNoBackgroundTaskTools(t, prov)
-		got := prov.seen()
-		for _, name := range []string{"Bash", "Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep"} {
-			if got[name] {
-				t.Errorf("auto was offered Norma's default tool %s", name)
-			}
-		}
-	})
-
 }
 
 func TestHasShellTool(t *testing.T) {

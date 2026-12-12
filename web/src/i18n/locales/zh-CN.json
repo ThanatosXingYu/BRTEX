@@ -1632,7 +1632,7 @@
   "One operation constraint, e.g. 'test only the current port, do not scan other ports'": "一条操作约束，如『仅测当前端口，不扫其他端口』",
   "One per line; domains, IPs, CIDRs, ICP filings, and company keywords are recognized automatically.": "每行一条，自动识别域名、IP、CIDR、ICP 备案和企业关键词。",
   "One success resets the counter, so an occasionally flaky config is not slowly ground into tripping.": "成功一次即清零，所以偶尔抽风的配置不会被慢慢攒到熔断。",
-  "Only {count} usable profile(s) right now, so the pool has no effect — at least 2 usable profiles (API Key set, or Ollama) with pool participation are required.": "当前仅有 {count} 个可用配置，模型池暂不生效——至少需要 2 个参与模型池的可用配置（已填写 API 密钥或使用 Ollama）。",
+  "Only {count} usable profile(s) right now, so the pool has no effect — at least 2 profiles with an API key and pool participation are required.": "当前仅有 {count} 个可用配置，模型池暂不生效——至少需要 2 个已填写 API 密钥并参与模型池的配置。",
   "Only applies to channels in \"digest\" mode.": "仅对「汇总」模式的渠道生效。",
   "Only commands inside the {scope} that {norule} are semantically judged by the model (allow / escalate to human / block)": "仅对 {scope} 内且{norule}的命令进行模型语义裁决（允许 / 转人工 / 阻止）",
   "Only outbound LLM requests go through this proxy; http/https/socks5 are supported, optionally with credentials (e.g. socks5://user:pass@host:port — URL-encode the password if it contains special characters). Leave empty for no proxy (direct connection).": "仅出站 LLM 请求经过此代理；支持 http/https/socks5，可选配认证信息（如 socks5://user:pass@host:port，密码包含特殊字符时需进行 URL 编码）。留空表示不使用代理（直连）。",

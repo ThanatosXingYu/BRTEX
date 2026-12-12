@@ -12,11 +12,11 @@ import (
 // tools (Monitor, TaskOutput, TaskStop, TaskList) start commands in the panel
 // process, outside the sandbox that Bash goes through, so no session gets them
 // while the sandbox is required. With the sandbox off, a session that has no
-// shell tool still must not gain one through Monitor: orchestration agents get
-// no background tools at all. A session that does have Bash or the interactive
-// shell keeps the task manager when the sandbox is off: Bash backgrounds long
-// commands, the pause kill switch ends a command's whole process group, and the
-// interactive shell keeps its PTY sessions on the same manager.
+// shell tool still must not gain one through Monitor. A session that does have
+// Bash or the interactive shell keeps the task manager when the sandbox is off:
+// Bash backgrounds long commands, the pause kill switch ends a command's whole
+// process group, and the interactive shell keeps its PTY sessions on the same
+// manager.
 // A nil tool list makes Norma install its own unconfined file and shell tools,
 // so nil becomes an empty list.
 func newSession(opts agentcore.Options) *agentcore.Session {
