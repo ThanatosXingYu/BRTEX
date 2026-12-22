@@ -9,11 +9,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/managementnet"
 )
 
 // allowLocalTargets decides whether delivering messages to loopback / link-local
@@ -40,6 +44,10 @@ import (
 // the guard.
 const AllowLocalTargetsEnv = "ARTEX_NOTIFY_ALLOW_LOCAL"
 
+// PrivateEndpointsEnv grants notification/chat-bridge delivery to exact
+// management-network endpoints, independently of task and LLM permissions.
+const PrivateEndpointsEnv = "ARTEX_NOTIFY_PRIVATE_ENDPOINTS"
+
 func allowLocalTargets() bool {
 	v := strings.TrimSpace(os.Getenv(AllowLocalTargetsEnv))
 	return v == "1" || strings.EqualFold(v, "true")
@@ -59,11 +67,28 @@ func isBlockedDialIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	// IPv4-mapped IPv6 (::ffff:127.0.0.1) must be converted back to IPv4 before
-	// the check, otherwise it bypasses it.
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
 	}
+	return blockedDialAddr(addr)
+}
+
+// blockedDialAddr classifies one address, including the IPv4-translating forms.
+// A NAT64 or 6to4 encoding of loopback, link-local or multicast is that address
+// (64:ff9b::7f00:1 is 127.0.0.1, 2002:a9fe:a9fe:: is 169.254.169.254), and the
+// literal IPv6 predicates cannot see it: an IPv6 address is never loopback
+// because the IPv4 address inside it is. The RFC 8215 local-use NAT64 prefix has
+// no extractable address, so the whole prefix is refused.
+func blockedDialAddr(addr netip.Addr) bool {
+	addr = addr.Unmap().WithZone("")
+	if v4, ok := managementnet.TranslatedIPv4(addr); ok {
+		return blockedDialAddr(v4)
+	}
+	if managementnet.IsLocalUseNAT64(addr) {
+		return true
+	}
+	ip := net.IP(addr.AsSlice())
 	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
 		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
 }
@@ -78,21 +103,109 @@ func isBlockedDialIP(ip net.IP) bool {
 // (cross-host redirects are already refused, but a same-host redirect can still
 // point the path elsewhere).
 func blockInternalDial(_, address string, _ syscall.RawConn) error {
-	if allowLocalTargets() {
-		return nil
-	}
+	return checkDeliveryDial("", address)
+}
+
+func checkDeliveryDial(endpoint, address string) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
 		return fmt.Errorf("cannot parse target address %q", host)
 	}
+	// A metadata endpoint is refused before any allowance is considered: it is
+	// not inside the overlay prefixes (the IPv6 ones are unique-local), so an
+	// exception or the local-targets escape hatch must not reach it either.
+	if managementnet.IsMetadata(addr) {
+		return errors.New("refusing delivery to a protected metadata address")
+	}
+	if managementnet.Contains(addr) {
+		if !privateEndpointAllowed(endpoint) {
+			return fmt.Errorf("refusing delivery to a protected management network (configure an exact host:port in %s for a self-hosted integration)", PrivateEndpointsEnv)
+		}
+		return nil
+	}
+	// The local-use NAT64 prefix is refused before the local-targets allowance:
+	// its IPv4 address sits at an operator-chosen offset, so the destination
+	// cannot be classified at all, and the allowance exists for a local service
+	// the operator runs, not for a translated address.
+	if managementnet.IsLocalUseNAT64(addr) {
+		return errors.New("refusing delivery to the RFC 8215 local-use NAT64 prefix")
+	}
+	if allowLocalTargets() {
+		return nil
+	}
+	// Strip the interface zone only for classification; the dial keeps it.
+	ip := net.IP(addr.WithZone("").AsSlice())
 	if isBlockedDialIP(ip) {
 		return fmt.Errorf("refusing to deliver to loopback/link-local address %s (if you really need to deliver to a local service, set %s=1)", ip, AllowLocalTargetsEnv)
 	}
 	return nil
+}
+
+func normalizedEndpoint(raw string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil || host == "" || strings.ContainsAny(host, " \t\r\n/*@?#[]\\") {
+		return ""
+	}
+	// SMTP resolves the original host without IDNA folding. Require ASCII
+	// exception identities; internationalized names must use their A-labels.
+	if strings.ContainsFunc(host, func(r rune) bool { return r > 127 }) {
+		return ""
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return ""
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		// Zones identify interfaces and are case-sensitive. Unmapping a zoned
+		// IPv4-in-IPv6 address would discard its zone and broaden the grant.
+		if ip.Zone() == "" {
+			ip = ip.Unmap()
+		}
+		host = ip.String()
+	} else {
+		// A trailing dot disables DNS search; keep it in the exception identity.
+		host = strings.ToLower(host)
+		name := strings.TrimSuffix(host, ".")
+		if len(name) == 0 || len(name) > 253 {
+			return ""
+		}
+		for label := range strings.SplitSeq(name, ".") {
+			if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+				return ""
+			}
+			for _, c := range label {
+				if c != '-' && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+					return ""
+				}
+			}
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(n))
+}
+
+func privateEndpointAllowed(endpoint string) bool {
+	key := normalizedEndpoint(endpoint)
+	if key == "" {
+		return false
+	}
+	for entry := range strings.SplitSeq(os.Getenv(PrivateEndpointsEnv), ",") {
+		if normalizedEndpoint(entry) == key {
+			return true
+		}
+	}
+	return false
+}
+
+// The original host:port selects the exception; Control checks every resolved
+// address before connecting. The exception never follows an IP to another name.
+func deliveryDialer(endpoint string, timeout time.Duration) *net.Dialer {
+	return &net.Dialer{Timeout: timeout, Control: func(_ string, address string, _ syscall.RawConn) error {
+		return checkDeliveryDial(endpoint, address)
+	}}
 }
 
 // notifyTransport adds only a dial guard on top of the default Transport. Clone
@@ -101,14 +214,16 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 var notifyTransport = func() *http.Transport {
 	t, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
-		return &http.Transport{}
+		t = &http.Transport{}
 	}
 	clone := t.Clone()
 	// Clone keeps ProxyFromEnvironment. The dial would then be to the proxy, so
 	// blockInternalDial would see the proxy address and a link-local target
 	// could still be reached through it. Notifications go direct.
 	clone.Proxy = nil
-	clone.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
+	clone.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		return deliveryDialer(address, 10*time.Second).DialContext(ctx, network, address)
+	}
 	return clone
 }()
 
@@ -140,6 +255,65 @@ var httpClient = &http.Client{
 	},
 }
 
+// sameOriginClient is httpClient with a stricter redirect policy, for a channel
+// that sends its credential in a request header (LINE's Authorization: Bearer).
+//
+// httpClient compares only the host, which is enough when the credential is in
+// the URL: a same-host redirect re-requests the URL the peer chose. A header
+// credential is different. Go's client resends Authorization on any redirect
+// that stays on the same host, including https://h to http://h, so the token
+// would cross the network in clear text. Here a redirect is followed only if it
+// keeps the original scheme, host and port.
+var sameOriginClient = &http.Client{
+	Timeout:       15 * time.Second,
+	Transport:     notifyTransport,
+	CheckRedirect: sameOriginRedirect,
+}
+
+// sameOriginRedirect is sameOriginClient's CheckRedirect. Every hop is compared
+// with the first request, so a chain cannot step away from the original origin
+// one hop at a time. The error names only scheme://host (never userinfo, path or
+// query), and redactTransportError strips the full URL that the client wraps it
+// with.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("too many redirects")
+	}
+	if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+		return fmt.Errorf("refusing redirect to a different origin (%s → %s)", originOf(via[0].URL), originOf(req.URL))
+	}
+	return nil
+}
+
+// sameOrigin reports whether a and b share scheme, host and port. The scheme and
+// host compare case-insensitively, and a missing port counts as the scheme's
+// default, so https://h and https://h:443 are the same origin.
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+// effectivePort returns u's explicit port, or the default port for its scheme.
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
+}
+
+// originOf renders scheme://host for an error message. url.URL.Host never holds
+// userinfo, so nothing secret is printed.
+func originOf(u *url.URL) string {
+	return u.Scheme + "://" + u.Host
+}
+
 // respBodyLimit caps how much of the response body is read. An abnormal peer may
 // spit back oversized content, while all we need is the error code and a short
 // error description to show in the delivery history.
@@ -155,6 +329,24 @@ const respBodyLimit = 8 << 10
 // failures and 5xx/408/429 are "retryable"; the remaining 4xx are "permanent
 // failures" — retrying a 403 just logs the same error 3 times.
 func doJSON(ctx context.Context, method, url string, headers map[string]string, payload any) ([]byte, error) {
+	return doRequest(ctx, httpClient, method, url, headers, payload, true)
+}
+
+// doJSONQuiet is doJSON for a channel whose request carries a credential the peer
+// could reflect back in its error body (LINE sends a bearer token in the
+// Authorization header). On a non-2xx status it reports only the HTTP status and
+// a fixed category, never the response body, so nothing the peer echoes reaches
+// the test-send response, the server logs, or notification_deliveries.last_error.
+// The caller picks the client, so a header-credential channel can also choose
+// sameOriginClient's redirect policy.
+func doJSONQuiet(ctx context.Context, client *http.Client, method, url string, headers map[string]string, payload any) ([]byte, error) {
+	return doRequest(ctx, client, method, url, headers, payload, false)
+}
+
+// doRequest is the shared implementation behind doJSON and doJSONQuiet. With
+// includeResponseBody false, a non-2xx error reports only the status code and a
+// fixed category, dropping the peer's response body.
+func doRequest(ctx context.Context, client *http.Client, method, url string, headers map[string]string, payload any, includeResponseBody bool) ([]byte, error) {
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
@@ -178,7 +370,7 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		// Connection refused, DNS failure, timeout — mostly transient, handed to
 		// backoff retries.
@@ -204,13 +396,21 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 	}
 	// 429 (rate limit) and 408 (timeout) are worth retrying; the remaining 4xx
 	// are configuration or permission problems, and retrying is pointless.
+	//
+	// detail carries the peer's response body only when the caller allows it;
+	// doJSONQuiet keeps it to the status code so a credential the peer reflects
+	// back cannot reach last_error.
+	detail := fmt.Sprintf("(HTTP %d)", resp.StatusCode)
+	if includeResponseBody {
+		detail = fmt.Sprintf("(HTTP %d): %s", resp.StatusCode, snippet(raw))
+	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
-		return nil, fmt.Errorf("peer rate limit or timeout (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("peer rate limit or timeout %s", detail)
 	}
 	if resp.StatusCode >= 500 {
-		return nil, fmt.Errorf("peer server error (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("peer server error %s", detail)
 	}
-	return nil, Permanent(fmt.Errorf("peer rejected the request (HTTP %d): %s", resp.StatusCode, snippet(raw)))
+	return nil, Permanent(fmt.Errorf("peer rejected the request %s", detail))
 }
 
 // snippet compresses a response body into a one-line short text for error

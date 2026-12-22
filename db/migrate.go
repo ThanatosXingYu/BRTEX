@@ -20,8 +20,7 @@ import (
 //go:embed migrations/*.sql
 var embeddedMigrationFiles embed.FS
 
-// Embedded migration files that EnsureLLMRecordsTable / EnsureLLMUsageTable
-// re-run on demand.
+// Original migrations for the LLM records and usage tables.
 const (
 	llmRecordsMigration = "0001_llm_records.sql"
 	llmUsageMigration   = "0002_llm_usage.sql"
@@ -47,6 +46,18 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 `
 
 var migrationNameRE = regexp.MustCompile(`^([0-9]{4})_[a-z0-9_]+\.sql$`)
+
+// BRTEX once used migration versions 30 and 31 before upstream BaaRai added
+// its own 0030–0049 range. Those files are now appended as 0050 and 0051.
+// When upgrading an existing BRTEX database, replace only the exact legacy
+// records so the upstream range can run in order and the idempotent BRTEX
+// migrations run again at their new versions. Each replacement happens in the
+// same transaction as the new migration, so a failure restores the legacy row.
+// Fresh databases match nothing.
+var legacyBRTEXMigrationRows = []migration{
+	{version: 30, name: "0030_autonomous_brtex_mode.sql", checksum: "0439112fdccc7cd1cdf32696e146fe9ab41f3b854da379caa783726a7fb2d499"},
+	{version: 31, name: "0031_auto_direct_tools.sql", checksum: "3075de6a52ab30ddaca8768b3fa5b31f92aad7a03179de42088c2e22536001ff"},
+}
 
 type migration struct {
 	version  int
@@ -139,11 +150,25 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 	for _, m := range migrations {
 		byVersion[m.version] = m
 	}
+	legacyByVersion := map[int]migration{}
+	for _, legacy := range legacyBRTEXMigrationRows {
+		legacyByVersion[legacy.version] = legacy
+	}
+	replacing := map[int]migration{}
 	for _, v := range appliedVersions {
 		r := applied[v]
 		m, ok := byVersion[v]
 		if !ok {
 			return fmt.Errorf("migration %04d (%s) is applied in the database but missing from this binary", v, r.name)
+		}
+		if r.name == m.name && r.checksum == m.checksum {
+			continue
+		}
+		if legacy, ok := legacyByVersion[v]; ok &&
+			r.name == legacy.name && r.checksum == legacy.checksum {
+			replacing[v] = legacy
+			delete(applied, v)
+			continue
 		}
 		if r.name != m.name {
 			return fmt.Errorf("migration %04d: database records file %s but this binary has %s", v, r.name, m.name)
@@ -155,8 +180,13 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 
 	// A pending version below the newest applied one would run out of order on
 	// this database: refuse it before writing anything.
-	if len(appliedVersions) > 0 {
-		maxVersion := appliedVersions[len(appliedVersions)-1]
+	maxVersion := 0
+	for version := range applied {
+		if version > maxVersion {
+			maxVersion = version
+		}
+	}
+	if maxVersion > 0 {
 		for _, m := range migrations {
 			if _, done := applied[m.version]; !done && m.version < maxVersion {
 				return fmt.Errorf("migration %s (%04d) is older than the applied migration %s (%04d); migrations must be appended, never inserted",
@@ -169,19 +199,35 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 		if _, done := applied[m.version]; done {
 			continue
 		}
-		if err := applyMigration(ctx, conn, m); err != nil {
+		legacy, replace := replacing[m.version]
+		if err := applyMigration(ctx, conn, m, legacy, replace); err != nil {
 			return fmt.Errorf("migration %04d (%s): %w", m.version, m.name, err)
 		}
 	}
 	return nil
 }
 
-func applyMigration(ctx context.Context, conn *sql.Conn, m migration) error {
+func applyMigration(ctx context.Context, conn *sql.Conn, m migration, legacy migration, replaceLegacy bool) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+	if replaceLegacy {
+		res, err := tx.ExecContext(ctx,
+			`DELETE FROM schema_migrations WHERE version=$1 AND name=$2 AND checksum=$3`,
+			legacy.version, legacy.name, legacy.checksum)
+		if err != nil {
+			return fmt.Errorf("retire legacy BRTEX migration %04d: %w", legacy.version, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("retire legacy BRTEX migration %04d: %w", legacy.version, err)
+		}
+		if n != 1 {
+			return fmt.Errorf("retire legacy BRTEX migration %04d: exact record not found", legacy.version)
+		}
+	}
 	// No args: pgx sends it over the simple protocol, which allows several statements.
 	if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 		return err
@@ -192,16 +238,18 @@ func applyMigration(ctx context.Context, conn *sql.Conn, m migration) error {
 	return tx.Commit()
 }
 
-// execEmbeddedMigration re-runs one embedded (idempotent) migration file in its
-// own transaction under the schema lock. It does not touch schema_migrations.
-// The lock is taken on a pooled connection, so this must never be called from
-// inside Open's withSchemaMigrationLock callback: it would wait on the lock
-// that callback's connection holds.
+// execEmbeddedMigration re-runs an idempotent migration without changing its record.
 func (d *DB) execEmbeddedMigration(name string) error {
 	content, err := fs.ReadFile(migrationsFS(), name)
 	if err != nil {
 		return err
 	}
+	return d.execSchemaDDL(string(content))
+}
+
+// execSchemaDDL runs on-demand setup in its own transaction under the schema
+// lock. Never call it from Open while the same lock is held on another connection.
+func (d *DB) execSchemaDDL(ddl string) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -210,7 +258,7 @@ func (d *DB) execEmbeddedMigration(name string) error {
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(string(content)); err != nil {
+	if _, err := tx.Exec(ddl); err != nil {
 		return err
 	}
 	return tx.Commit()

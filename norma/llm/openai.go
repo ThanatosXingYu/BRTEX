@@ -64,9 +64,10 @@ type oaThinking struct {
 }
 
 type oaReq struct {
-	Model    string      `json:"model"`
-	Messages []oaMessage `json:"messages"`
-	Tools    []oaTool    `json:"tools,omitempty"`
+	PromptCacheKey string      `json:"prompt_cache_key,omitempty"`
+	Model          string      `json:"model"`
+	Messages       []oaMessage `json:"messages"`
+	Tools          []oaTool    `json:"tools,omitempty"`
 	// MaxTokens and MaxCompletionTokens are mutually exclusive: buildBody fills
 	// exactly one of them per Config.MaxTokensField, and omitempty drops the
 	// other. Sending both would make OpenAI reject the request.
@@ -260,11 +261,12 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	msgs = sanitizeOpenAIMessages(msgs, thinking)
 
 	body := oaReq{
-		Model:       p.cfg.Model,
-		Messages:    msgs,
-		Temperature: req.Temperature,
-		Stop:        req.Stop,
-		Stream:      stream,
+		PromptCacheKey: req.PromptCacheKey,
+		Model:          p.cfg.Model,
+		Messages:       msgs,
+		Temperature:    req.Temperature,
+		Stop:           req.Stop,
+		Stream:         stream,
 	}
 	// The output cap goes into exactly one key. Reasoning models accept only
 	// "max_completion_tokens"; everything else still takes "max_tokens", which
@@ -420,7 +422,7 @@ func (p *openaiProvider) Complete(ctx context.Context, req CompletionRequest) (M
 		if err != nil {
 			return Message{}, "", Usage{}, err
 		}
-		raw, rerr := io.ReadAll(resp.Body)
+		raw, rerr := readBody(resp.Body, maxResponseBytes)
 		resp.Body.Close()
 		if rerr != nil {
 			return Message{}, "", Usage{}, rerr

@@ -2,30 +2,44 @@ package llmpool
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+// Inside synctest the clock moves only when all goroutines block. Exercise
+// both sides of the exact expiry without waiting for a real cooldown.
+func checkCooldown(t *testing.T, reg *Registry, want time.Duration) {
+	t.Helper()
+	if got := time.Until(reg.Get(1).OpenUntil); got != want {
+		t.Fatalf("cooldown = %v, want %v", got, want)
+	}
+	time.Sleep(want - time.Nanosecond)
+	if !reg.IsOpen(1) {
+		t.Fatalf("breaker closed before %v elapsed", want)
+	}
+	time.Sleep(time.Nanosecond)
+	if reg.IsOpen(1) {
+		t.Fatalf("breaker still open at %v", want)
+	}
+}
 
 // A configured soft-trip threshold replaces the default: two transient failures
 // are enough, and the fixed cooldown replaces the 1/5/30min ladder.
 func TestSetPolicyOverridesThresholdAndCooldown(t *testing.T) {
-	reg := NewRegistry(nil, nil)
-	reg.SetPolicy(2, 90*time.Second)
-	if reg.Trip(1, "429", false) {
-		t.Fatal("tripped on the first transient failure, want the second")
-	}
-	if !reg.Trip(1, "429", false) {
-		t.Fatal("should trip on transient failure #2")
-	}
-	st := reg.Get(1)
-	if d := time.Until(st.OpenUntil); d < 80*time.Second || d > 90*time.Second {
-		t.Fatalf("cooldown=%v, want ~90s", d)
-	}
-	// Every later trip keeps the same fixed window instead of climbing the ladder.
-	reg.Trip(1, "429", true)
-	st = reg.Get(1)
-	if d := time.Until(st.OpenUntil); d < 80*time.Second || d > 90*time.Second {
-		t.Fatalf("second cooldown=%v, want ~90s (fixed)", d)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewRegistry(nil, nil)
+		reg.SetPolicy(2, 90*time.Second)
+		if reg.Trip(1, "429", false) {
+			t.Fatal("tripped on the first transient failure, want the second")
+		}
+		if !reg.Trip(1, "429", false) {
+			t.Fatal("should trip on transient failure #2")
+		}
+		checkCooldown(t, reg, 90*time.Second)
+		// Every later trip keeps the same fixed window.
+		reg.Trip(1, "429", true)
+		checkCooldown(t, reg, 90*time.Second)
+	})
 }
 
 // A negative threshold turns off soft tripping entirely: transient failures never

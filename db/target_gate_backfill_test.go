@@ -5,10 +5,9 @@ import (
 	"testing"
 )
 
-// TestTargetGateBackfillMigration0022 proves that migration 0022 backfills
-// target_gate=true on existing active scoped tasks (company, intercept rules,
-// or task_scope) while leaving finished/unscoped tasks and explicitly opted-out
-// tasks with target_gate=false.
+// Migration 0022 historically backfilled target_gate=true on active scoped
+// tasks. BRTEX's appended autonomous-mode migration must then clear those
+// gates again, without losing tasks, scope, rules, or explicit decisions.
 func TestTargetGateBackfillMigration0022(t *testing.T) {
 	dsn := scratchDSN(t, "tg_backfill_0022")
 
@@ -105,9 +104,9 @@ func TestTargetGateBackfillMigration0022(t *testing.T) {
 		}
 	}
 
-	check("active-company", tCompany.ID, true, false)
-	check("active-rule", tRule.ID, true, false)
-	check("active-task-scope", tScope.ID, true, false)
+	check("active-company", tCompany.ID, false, true)
+	check("active-rule", tRule.ID, false, true)
+	check("active-task-scope", tScope.ID, false, true)
 	check("done-company", tDone.ID, false, false)
 	check("active-unscoped", tUnscoped.ID, false, false)
 	check("explicit-opt-out", tOptOut.ID, false, true)

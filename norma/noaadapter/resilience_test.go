@@ -265,7 +265,7 @@ func TestTier1ArchivesContainTheOriginalText(t *testing.T) {
 	}
 
 	checked := 0
-	for _, b := range noa.ActiveBlocks(sess.State()) {
+	for _, b := range sess.State().Blocks {
 		if b.Tier != 1 {
 			continue
 		}

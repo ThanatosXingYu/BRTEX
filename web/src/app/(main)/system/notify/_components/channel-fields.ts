@@ -14,6 +14,8 @@ export const KIND_LABEL: Record<string, string> = {
   telegram: "Telegram",
   email: t("Email"),
   slack: "Slack",
+  teams: "Microsoft Teams",
+  line: "LINE",
 };
 
 // Config field definitions per channel.
@@ -111,6 +113,17 @@ export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
       ),
     },
   ],
+  teams: [
+    {
+      key: "webhook",
+      label: "Webhook URL",
+      kind: "text",
+      placeholder: "https://….environment.api.powerplatform.com/powerautomate/...",
+      help: t(
+        "In Teams: open the channel or chat, choose ⋯ → Workflows, pick 'Send webhook alerts to a channel' (or 'to a chat'), finish the flow and paste the URL it shows here. Each URL posts to one destination; to notify several, add one notification channel here per URL. Treat the URL as a secret. Old Office 365 connector URLs are not accepted. Teams only confirms receipt: if the workflow fails later (for example, its owner left), ARTEX cannot see it, so check the flow's run history in Power Automate.",
+      ),
+    },
+  ],
   telegram: [
     { key: "bot_token", label: "Bot Token", kind: "password", placeholder: "123456:ABC-DEF..." },
     { key: "chat_id", label: "Chat ID", kind: "text", placeholder: "-1001234567890" },
@@ -120,6 +133,29 @@ export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
       kind: "text",
       placeholder: "https://api.telegram.org",
       help: t("Leave empty for the official URL; fill in when proxying a self-hosted Bot API"),
+    },
+  ],
+  line: [
+    {
+      key: "channel_access_token",
+      label: "Channel Access Token",
+      kind: "password",
+      placeholder: "long-lived channel access token",
+      help: "In the LINE Developers console, open your Messaging API channel and issue a long-lived channel access token. Treat it as a secret.",
+    },
+    {
+      key: "to",
+      label: "Recipient ID",
+      kind: "text",
+      placeholder: "Uxxxxxxxx / Cxxxxxxxx / Rxxxxxxxx",
+      help: "The push target: a LINE userId, groupId, or roomId. Read it from a webhook event's source, or use your own userId shown in the LINE Developers console.",
+    },
+    {
+      key: "base_url",
+      label: "API URL",
+      kind: "text",
+      placeholder: "https://api.line.me",
+      help: "Leave empty for the official URL; fill in when proxying a self-hosted endpoint.",
     },
   ],
   email: [

@@ -16,6 +16,8 @@ func TestArgvAllowDenylist(t *testing.T) {
 		"git", "/usr/bin/git", "cmake", "cmake3", "/usr/bin/cmake", "ctest", "cpack",
 		"sqlmap", "/usr/bin/sqlmap", "sqlite", "sqlite3", "/usr/bin/sqlite3", "nmap", "/usr/bin/nmap",
 		"sqlmap.py", "/opt/sqlmap/sqlmap.py", "sqlmapapi", "/opt/sqlmap/sqlmapapi.py", "sqlite3.exe", "nmap.exe", "nmap.sh",
+		"sort", "/usr/bin/sort", "split", "/usr/bin/split", "install", "/usr/bin/install",
+		"ssh-agent", "/usr/bin/ssh-agent", "sshpass", "/usr/bin/sshpass", "wget", "/usr/bin/wget",
 	} {
 		if !ArgvAllowDenied(prog) {
 			t.Errorf("%q is not denied", prog)
@@ -53,6 +55,8 @@ func TestAlwaysAllowPrefix(t *testing.T) {
 		"python":         {"Bash", bash("python3.11 -c 'import os'")},
 		"path to python": {"Bash", bash("/usr/bin/python3 x.py")},
 		"find":           {"Bash", bash("find . -exec sh -c id ;")},
+		"tmux":           {"Bash", bash("tmux new-session -d -s x 'id'")},
+		"path to tmux":   {"Bash", bash("/usr/bin/tmux run-shell 'id'")},
 		"rm":             {"Bash", bash("rm -rf /")},
 		"docker":         {"Bash", bash("docker run --privileged x")},
 		"git":            {"Bash", bash("git status")},
@@ -68,6 +72,14 @@ func TestAlwaysAllowPrefix(t *testing.T) {
 		"sqlite3.exe":    {"Bash", bash("sqlite3.exe -version")},
 		"nmap":           {"Bash", bash("nmap -sV -p 80 127.0.0.1")},
 		"path to nmap":   {"Bash", bash("/usr/bin/nmap -p 80 127.0.0.1")},
+		"ffuf":           {"Bash", bash("ffuf -u http://127.0.0.1/FUZZ -w /opt/wordlists/api.txt")},
+		"path to ffuf":   {"Bash", bash("/usr/local/bin/ffuf -input-cmd 'id' -u http://127.0.0.1/FUZZ")},
+		"sort":           {"Bash", bash("sort -u hosts.txt")},
+		"split":          {"Bash", bash("split -l 100 targets.txt")},
+		"install":        {"Bash", bash("install -m 0755 bin/a /tmp/a")},
+		"ssh-agent":      {"Bash", bash("ssh-agent sh -c id")},
+		"sshpass":        {"Bash", bash("sshpass -p pw ssh user@host")},
+		"wget":           {"Bash", bash("wget -qO- http://127.0.0.1/")},
 	} {
 		if got, err := AlwaysAllowPrefix(c.tool, c.input); err == nil {
 			t.Errorf("%s: prefix %q, want a refusal", name, got)

@@ -121,7 +121,7 @@ func TestTargetGatePostureRouteFollowsGatePatch(t *testing.T) {
 			t.Fatalf("%s: posture = %+v, want counts (%d, %d) and observation time", label, got, ungated, optedOut)
 		}
 	}
-	check("new implicit-off task", baseline.UngatedUnfinishedTasks+1, baseline.ExplicitOptOutTasks)
+	check("new implicit-off task", baseline.UngatedUnfinishedTasks+1, baseline.ExplicitOptOutTasks+1)
 	if code, body := g.do(t, http.MethodPatch, "/api/tasks/"+task.ID, `{"target_gate":true}`); code != http.StatusOK {
 		t.Fatalf("enable gate: %d %v", code, body)
 	}

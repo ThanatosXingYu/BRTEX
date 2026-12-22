@@ -8,10 +8,12 @@
 # binaries job uses, so the image binary and the published release binary come from
 # one source.
 
+ARG BASE_REGISTRY=docker.io/library
+
 # ---------------------------------------------------------------- frontend ---
 # Pinned to the Node 22 line the CI/release workflows use. On the build platform
 # only; the frontend static export is architecture-independent.
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS web
+FROM --platform=$BUILDPLATFORM ${BASE_REGISTRY}/node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS web
 ENV NEXT_TELEMETRY_DISABLED=1
 # BRTEX: mainland-China builds pull npm packages from a domestic mirror.
 # Override with --build-arg NPM_REGISTRY=https://registry.npmjs.org when abroad.
@@ -29,7 +31,7 @@ RUN --mount=type=cache,target=/src/web/.next/cache npm run build:static
 # GOTOOLCHAIN=local, so a floating 1.26 tag that lags go.mod fails the build;
 # bump this together with the go line in go.mod. The binary is CGO-free, so this
 # stage runs on the build platform and cross-compiles to $TARGETARCH without QEMU.
-FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS build
+FROM --platform=$BUILDPLATFORM ${BASE_REGISTRY}/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
 WORKDIR /src
 # BRTEX: default to the mainland-China module proxy. Override with
 # --build-arg GOPROXY=https://proxy.golang.org,direct when building abroad.
@@ -80,7 +82,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 #
 # sqlmap has no release binaries: it is a shallow clone of a pinned tag, checked
 # against the expected commit, which is the same idea.
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS tools
+FROM --platform=$BUILDPLATFORM ${BASE_REGISTRY}/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS tools
 ARG TARGETARCH
 ARG NUCLEI_VERSION=v3.11.1
 ARG NUCLEI_SHA256_AMD64=ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6
@@ -174,7 +176,7 @@ RUN set -eux; \
     test "$count" -gt 10000
 
 # ---------------------------------------------------------------- runtime ---
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+FROM ${BASE_REGISTRY}/python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 ARG TARGETARCH
 # Common tools: ripgrep / curl / vim, plus a set of recon staples (add/remove as needed).
 RUN export HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= NO_PROXY='*'; \
@@ -255,18 +257,27 @@ RUN set -eux; \
 # bbot recursive recon orchestrator (#117): blacklanternsecurity/bbot, AGPL-3.0
 # (same license as ARTEX; standalone CLI dependency, not linked code). Own venv to
 # isolate it from the image python, installed from a fully hashed lock
-# (requirements-bbot.lock, 68 packages, generated for CPython 3.12). Module
+# (requirements-bbot.lock, 60 packages, generated for CPython 3.12). Module
 # dependencies are preinstalled (--install-all-deps) so scans never need pip at
 # runtime, which would fail under a program's egress allowlist. The lock pins the
 # base install; bbot's module extras are still resolved by --install-all-deps.
-ARG BBOT_VERSION=3.0.2
+#
+# orjson <= 3.13.0 is unpatched (CVE-2026-111182, CVE-2026-111186,
+# CVE-2026-111189). Trail of Bits' meteorjson fork keeps the 3.13 API and fixes
+# the reported flaws; meteorjson-orjson installs a .pth import hook so bbot's
+# `import orjson` resolves to meteorjson. orjson itself is removed after bbot's
+# own dependency install; the assertion below fails the build if the hook is not
+# in effect.
+ARG BBOT_VERSION=3.1.0
 COPY requirements-bbot.lock /tmp/requirements-bbot.lock
+COPY requirements-bbot-meteorjson.lock /tmp/requirements-bbot-meteorjson.lock
 # arm64: bbot's Chrome and retirejs's Node are x86-64; use native builds.
 RUN set -eux; \
     python -m venv /opt/bbot; \
     /opt/bbot/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bbot.lock; \
+    /opt/bbot/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bbot-meteorjson.lock; \
+    rm -f /tmp/requirements-bbot.lock /tmp/requirements-bbot-meteorjson.lock; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
-    rm -f /tmp/requirements-bbot.lock; \
     ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
       apt-get update; \
@@ -280,6 +291,8 @@ RUN set -eux; \
       printf '\nmodules:\n  gowitness:\n    chrome_path: /usr/bin/chromium\n' >> /root/.config/bbot/bbot.yml; \
     fi; \
     bbot --version >/dev/null; \
+    /opt/bbot/bin/pip uninstall -y orjson; \
+    /opt/bbot/bin/python -c 'import orjson, meteorjson; assert orjson is meteorjson, orjson.__file__'; \
     bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs >/dev/null 2>&1 || true; \
     bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }

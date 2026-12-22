@@ -194,6 +194,10 @@ type ToolSchema struct {
 
 // CompletionRequest is a single, provider-neutral model invocation.
 type CompletionRequest struct {
+	// PromptCacheKey is an optional, stable routing hint for compatible Chat and
+	// Responses endpoints. It belongs to this request, never to a shared provider.
+	// Empty omits the field. Hosts decide endpoint support; Anthropic ignores it.
+	PromptCacheKey string
 	// System is the host-controlled system prompt, in segments. The SDK injects
 	// no presets (design decision 1). Segments are joined with blank lines.
 	System []string

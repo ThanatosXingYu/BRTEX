@@ -5,9 +5,9 @@
 ## 项目来源
 
 - 原始基线：[Autumn-27/ARTEX](https://github.com/Autumn-27)，基于最后的开源版本 v0.3.15。
-- 上游合并：[BaaRai/ARTEX](https://github.com/BaaRai/ARTEX)，当前同步到 `5967e8f0`（`v0.7.1-582-g5967e8f0`）。
+- 上游合并：[BaaRai/ARTEX](https://github.com/BaaRai/ARTEX)，当前同步到 `9657aabb`。
 - 本地维护：[ThanatosXingYu/BRTEX](https://github.com/ThanatosXingYu/BRTEX)。
-- `norma/`：BRTEX 本地维护的 Norma `v0.4.13`，通过 `go.mod replace` 接入，用于保留断流续写等定制。
+- `norma/`：BRTEX 本地维护的 Norma `v0.4.14`，通过 `go.mod replace` 接入，用于保留断流续写等定制。
 - [RuoJi6/ARTEX](https://github.com/RuoJi6/ARTEX) 仅用于功能对比，未合入。
 
 BRTEX 保留 BaaRai 的主干能力，并叠加面向长期无人值守、国内网络和 Windows Docker Desktop 的修改。

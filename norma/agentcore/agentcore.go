@@ -517,14 +517,9 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 	// returned, before the new user message.
 	if s.tasks != nil {
 		if notes := s.tasks.DrainNotifications(); len(notes) > 0 {
-			var b strings.Builder
-			for i, n := range notes {
-				if i > 0 {
-					b.WriteString("\n")
-				}
-				b.WriteString(n.String())
-			}
-			nm := llm.UserText(b.String())
+			// Same rendering as the harness loop. With the boundary on, the block is
+			// framed here, before Query, and Query's system note explains the frame.
+			nm := llm.UserText(harness.RenderNotifications(notes, s.opts.UntrustedOutputBoundary))
 			s.messages = append(s.messages, nm)
 			if s.writer != nil {
 				s.writer.RecordMessage(nm, llm.Usage{})

@@ -2,6 +2,7 @@
 // Unmatched routes always return safe defaults ([] / {} / {ok:true}) so no page ever crashes.
 // Only entered via the http() short-circuit in api.ts when NEXT_PUBLIC_MOCK=1.
 
+import { ApiError } from "../api-fetch";
 import {
   classifyCompanyScopeLine,
   companyScopeRuleError,
@@ -45,10 +46,11 @@ const mockInterceptDetails = structuredClone(D.interceptDetails);
 const mockTasks = structuredClone(D.tasks);
 
 export function getMockTargetGatePosture(
-  tasks: readonly (Pick<Task, "status" | "target_gate"> & { target_gate_opt_out?: boolean })[],
+  tasks: readonly (Pick<Task, "status" | "target_gate" | "turbo"> & { target_gate_opt_out?: boolean })[],
 ) {
   let ungated = 0;
   let explicitOptOut = 0;
+  let turbo = 0;
   for (const task of tasks) {
     if (task.status === "done" || task.status === "failed" || task.status === "timeout") continue;
     if (typeof task.target_gate !== "boolean" || typeof task.target_gate_opt_out !== "boolean") {
@@ -58,15 +60,19 @@ export function getMockTargetGatePosture(
       ungated++;
       if (task.target_gate_opt_out) explicitOptOut++;
     }
+    // Turbo is counted on its own: a Turbo task with the gate on is in neither count above.
+    if (task.turbo === true) turbo++;
   }
   return {
     ungated_unfinished_tasks: ungated,
     explicit_opt_out_tasks: explicitOptOut,
+    turbo_unfinished_tasks: turbo,
     observed_at: new Date().toISOString(),
   };
 }
 const mockFindings = structuredClone(D.findings);
 const mockLLMRecords = structuredClone(D.llmRecords);
+const mockProfileTimeouts = new Map(D.llmProfiles.map((p) => [Number(p.id), p.request_timeout_seconds ?? 0]));
 const mockTaskTemplates = structuredClone(D.taskTemplates);
 const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
@@ -241,6 +247,7 @@ const mockTaskArchives: MockTaskArchive[] = [];
 let nextMockTaskArchiveID = 1;
 const mockTaskAssetIDs = new Map(D.tasks.map((task, index) => [task.id, index + 1]));
 const mockTaskScopes = new Map<string, TaskScopeRow[]>();
+const mockDreamerSettings = new Map<string, { enabled: boolean; revision: string }>();
 type MockTaskAssetSource = Pick<Asset, "task_source" | "task_source_summary" | "task_source_node_id">;
 const mockTaskAssetSources = new Map<string, MockTaskAssetSource>();
 let nextMockTaskAssetID = D.tasks.length + 1;
@@ -1228,6 +1235,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       status: "created",
       target_gate: requestedTargetGate ?? hasScope,
       target_gate_opt_out: requestedTargetGate === false,
+      turbo: b.turbo !== false,
       created_at: now.toISOString(),
       created_unix: Math.floor(now.getTime() / 1000),
       paused: false,
@@ -1403,6 +1411,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       task.target_gate = b.target_gate;
       task.target_gate_opt_out = !b.target_gate;
     }
+    if (typeof b.turbo === "boolean") task.turbo = b.turbo;
     if (typeof b.pinned === "boolean") {
       task.pinned = b.pinned;
       task.pinned_at = b.pinned ? (task.pinned_at ?? new Date().toISOString()) : null;
@@ -1461,6 +1470,18 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       findings_deleted: findingsDeleted,
       llm_records_deleted: llmRecordsDeleted,
     };
+  }
+  if (seg[0] === "tasks" && seg[2] === "dreamer" && seg[3] === "settings" && (m === "GET" || m === "PUT")) {
+    let current = mockDreamerSettings.get(seg[1]) ?? { enabled: false, revision: "0" };
+    if (m === "PUT") {
+      if (typeof b.enabled !== "boolean" || typeof b.revision !== "string") throw new ApiError("Invalid settings", 400);
+      if (current.enabled !== b.enabled) {
+        if (current.revision !== b.revision) throw new ApiError("Dreamer settings changed", 409);
+        current = { enabled: b.enabled, revision: String(Number(current.revision) + 1) };
+        mockDreamerSettings.set(seg[1], current);
+      }
+    }
+    return { ...current, passes_today: 0, input_tokens: 0, output_tokens: 0 };
   }
   if (seg[0] === "tasks" && seg[2] === "llm" && m === "PUT") {
     const ids = [...((b.llm_profile_ids as number[] | undefined) ?? [])];
@@ -1563,6 +1584,31 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // ── Coverage / coverage graph / asset links (per task) ──
   if (seg[0] === "tasks" && seg[2] === "coverage" && seg.length === 3) return D.coverage;
+  if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "frontier" && seg.length === 4) {
+    return {
+      task_mode: "goal",
+      coverage_risk_classes: [],
+      counts_by_state: {},
+      open_count: 0,
+      total_count: 0,
+      top_uncovered: [],
+    };
+  }
+  if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "waive" && seg.length === 4 && m === "POST") {
+    return {
+      waived: 0,
+      frontier: {
+        task_mode: "goal",
+        coverage_risk_classes: [],
+        counts_by_state: {},
+        open_count: 0,
+        total_count: 0,
+        top_uncovered: [],
+      },
+    };
+  }
+  if (seg[0] === "tasks" && seg[2] === "dreamer" && seg[3] === "candidates" && m === "GET")
+    return { items: [], next_before: "" };
   if (seg[0] === "tasks" && seg[2] === "coverage-graph") return D.coverageGraph;
   if (seg[0] === "tasks" && seg[2] === "asset-refs") return D.assetRefsFor(Number(q.get("asset_id") ?? 0));
 
@@ -2328,6 +2374,15 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       message_total: items.filter((message) => message.direction !== "meta").length,
     };
   }
+  if (path === "/settings/dnslog" && m === "GET") return { enabled: false, server: "", domain: "", token_set: false };
+  if (path === "/settings/dnslog" && m === "PUT")
+    return { enabled: b.enabled, server: b.server, domain: b.domain, token_set: Boolean(b.token) };
+  if (path === "/settings/dnslog/test" && m === "POST") return { ok: true };
+  if (path === "/settings/ssrf-verification" && m === "GET") return { url: ssrfVerificationURL };
+  if (path === "/settings/ssrf-verification" && m === "PUT") {
+    ssrfVerificationURL = String(b.url ?? "");
+    return { url: ssrfVerificationURL };
+  }
   if (path === "/settings" && m === "GET") return D.settings;
   if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
@@ -2370,11 +2425,29 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (path === "/llm" && m === "GET") return D.llmConfig;
   if (path === "/llm" && m === "POST") return { ok: true };
-  if (path === "/llm/test")
-    return { ok: true, latency_ms: 128, model: String(b.model ?? "claude-opus-4-8"), reply: "OK" };
-  if (path === "/llm/profiles" && m === "GET") return { profiles: D.llmProfiles };
-  if (path === "/llm/profiles" && m === "POST") return { id: Number(b.id) || 3 };
-  if (path === "/llm/profiles/active") return { ok: true };
+  if (path === "/llm/profiles" && m === "GET") {
+    const profiles = D.llmProfiles.map((p) => ({
+      ...p,
+      request_timeout_seconds: mockProfileTimeouts.get(Number(p.id)),
+    }));
+    return { profiles };
+  }
+  if (m === "POST" && (path === "/llm/test" || path === "/llm/profiles")) {
+    const testing = path === "/llm/test";
+    const profileId = Number(testing ? b.profile_id : b.id);
+    const seconds = b.request_timeout_seconds ?? mockProfileTimeouts.get(profileId) ?? 0;
+    const request_timeout_seconds = Math.min(86400, Math.max(-1, Math.trunc(Number(seconds))));
+    if (testing) {
+      const stored = D.llmProfiles.find((p) => Number(p.id) === profileId);
+      const model = String(b.model ?? stored?.model ?? "claude-opus-4-8");
+      return { ok: true, latency_ms: 128, model, reply: "OK", request_timeout_seconds };
+    }
+    const id = profileId || Math.max(0, ...mockProfileTimeouts.keys()) + 1;
+    mockProfileTimeouts.set(id, request_timeout_seconds);
+    return { id, request_timeout_seconds, active_profile_reload: "applied" };
+  }
+  if (path === "/llm/profiles/active") return { ok: true, active_profile_reload: "applied" };
+  if (path === "/llm/profiles/reload" && m === "POST") return { active_profile_reload: "applied" };
   if (path === "/llm/pool" && m === "GET") return D.llmPool;
   if (path === "/llm/pool/reset")
     return { ...D.llmPool, chain: D.llmPool.chain.map((c) => ({ ...c, state: "ok", fails: 0, cooldown_secs: 0 })) };
@@ -2535,6 +2608,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       detail.execution_status = b.decision === "allowed" ? "unknown" : "not_executed";
       detail.output = b.decision === "allowed" ? "Demo mode did not execute the tool." : "";
     }
+    if (b.allow_egress && b.decision === "allowed") {
+      if (row.decision_source === "target" && row.task_id) return { ok: true, egress_granted: ["app.example.com"] };
+      return { ok: true, egress_granted: [] };
+    }
     return { ok: true };
   }
   if (seg[0] === "intercept" && seg[1] === "history" && seg.length === 3) {
@@ -2549,10 +2626,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const decisionSource = q.get("decision_source") || "";
     if (status && !["pending", "allowed", "denied", "timeout"].includes(status))
       throw new Error("invalid approval status");
-    if (decisionSource && !["model", "rule", "unknown"].includes(decisionSource))
+    if (decisionSource && !["model", "rule", "target", "unknown"].includes(decisionSource))
       throw new Error("invalid decision source");
     const decidedBy = q.get("decided_by") || "";
-    if (decidedBy && !["human", "rule", "model", "system"].includes(decidedBy)) throw new Error("invalid decided_by");
+    if (decidedBy && !["human", "rule", "model", "system", "turbo"].includes(decidedBy))
+      throw new Error("invalid decided_by");
     const filtered = mockInterceptHistory.filter((row) => {
       const source =
         row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[model]") ? "model" : "unknown");
@@ -2614,3 +2692,5 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     ? []
     : {};
 }
+
+let ssrfVerificationURL = "";

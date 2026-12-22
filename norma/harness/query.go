@@ -335,14 +335,7 @@ func (l *loop) injectTaskNotifications() bool {
 	if len(notes) == 0 {
 		return false
 	}
-	var b strings.Builder
-	for i, n := range notes {
-		if i > 0 {
-			b.WriteString("\n")
-		}
-		b.WriteString(n.String())
-	}
-	msg := llm.UserText(b.String())
+	msg := llm.UserText(RenderNotifications(notes, l.in.UntrustedOutputBoundary))
 	l.messages = append(l.messages, msg)
 	l.record(msg, llm.Usage{})
 	return true

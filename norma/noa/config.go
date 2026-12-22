@@ -99,10 +99,16 @@ func DefaultConfig(modelContextLimit int) Config {
 			MaxContextLimitPct:    0.75,
 			MinContextLimitPct:    0.45,
 			EmergencyThresholdPct: 0.95,
-			GrowthRatio:           0.05,
-			GrowthFloor:           50_000,
+			// Growth must actually track the window: Floor == Cap would collapse
+			// the "adaptive" unit into a constant (a 40k and a 400k window would
+			// pace identically), and a cadence step that large cannot release
+			// suppression inside small windows before they overflow. 40% of the
+			// window, clamped to [10k, 50k], keeps every cadence step well inside
+			// small windows while preserving the shipped ~50k unit at 128k+.
+			GrowthRatio:           0.4,
+			GrowthFloor:           10_000,
 			GrowthCap:             50_000,
-			MinGrowthFloor:        20_000,
+			MinGrowthFloor:        2_000,
 			MinGrowthRatio:        0.45,
 			Tier2GrowthMultiplier: 1.5,
 		},

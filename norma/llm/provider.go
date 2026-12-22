@@ -185,6 +185,7 @@ type Provider interface {
 // NewProvider builds a built-in provider for cfg.Format. Missing APIKey/BaseURL
 // fall back to standard environment variables and public endpoints.
 func NewProvider(cfg Config) (Provider, error) {
+	cfg.BaseURL = cfg.ResolvedBaseURL()
 	if cfg.HTTPClient == nil {
 		client, err := defaultHTTPClient(cfg.Proxy)
 		if err != nil {
@@ -200,9 +201,6 @@ func NewProvider(cfg Config) (Provider, error) {
 		if cfg.APIKey == "" {
 			cfg.APIKey = os.Getenv("ANTHROPIC_API_KEY")
 		}
-		if cfg.BaseURL == "" {
-			cfg.BaseURL = envOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
-		}
 		if cfg.APIVersion == "" {
 			cfg.APIVersion = "2023-06-01"
 		}
@@ -211,20 +209,31 @@ func NewProvider(cfg Config) (Provider, error) {
 		if cfg.APIKey == "" {
 			cfg.APIKey = os.Getenv("OPENAI_API_KEY")
 		}
-		if cfg.BaseURL == "" {
-			cfg.BaseURL = envOr("OPENAI_BASE_URL", "https://api.openai.com/v1")
-		}
 		return &openaiProvider{cfg: cfg}, nil
 	case FormatOpenAIResponses:
 		if cfg.APIKey == "" {
 			cfg.APIKey = os.Getenv("OPENAI_API_KEY")
 		}
-		if cfg.BaseURL == "" {
-			cfg.BaseURL = envOr("OPENAI_BASE_URL", "https://api.openai.com/v1")
-		}
 		return &openaiResponsesProvider{cfg: cfg}, nil
 	default:
 		return nil, fmt.Errorf("llm: unknown format %q (use anthropic, openai or openai-responses)", cfg.Format)
+	}
+}
+
+// ResolvedBaseURL applies the same endpoint defaults as NewProvider. Hosts may
+// resolve once and pass the result back in BaseURL to keep endpoint policies
+// consistent with SDK serialization, including environment-variable fallbacks.
+func (c Config) ResolvedBaseURL() string {
+	if c.BaseURL != "" {
+		return c.BaseURL
+	}
+	switch c.Format {
+	case FormatAnthropic:
+		return envOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+	case FormatOpenAI, FormatOpenAIResponses:
+		return envOr("OPENAI_BASE_URL", "https://api.openai.com/v1")
+	default:
+		return c.BaseURL
 	}
 }
 
