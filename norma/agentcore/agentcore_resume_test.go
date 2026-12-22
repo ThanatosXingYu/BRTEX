@@ -8,12 +8,15 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
-func TestCleanResumedDropsOrphansEmptySignatureAndPreservesAskOperatorResume(t *testing.T) {
-	// Case 1: non-trailing orphan tool_use + orphan tool_result + unsigned BlockThinking are stripped.
+func TestCleanResumedDropsOrphansEmptyThinkingAndPreservesAskOperatorResume(t *testing.T) {
+	// Case 1: non-trailing orphan tool_use + orphan tool_result + an empty thinking
+	// block are stripped. Text-only unsigned thinking is provider state for
+	// OpenAI Responses/DeepSeek and must survive Resume.
 	msgs := []llm.Message{
 		llm.UserText("start"),
 		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
 			{Type: llm.BlockThinking, Thinking: "unsigned", Signature: ""},
+			{Type: llm.BlockThinking, Thinking: "", Signature: ""},
 			{Type: llm.BlockThinking, Thinking: "signed", Signature: "sig1"},
 			llm.TextBlock("step 1"),
 			{Type: llm.BlockToolUse, ID: "orphan_use", Name: "Bash", Input: json.RawMessage(`{"command":"ls"}`)},
@@ -27,8 +30,8 @@ func TestCleanResumedDropsOrphansEmptySignatureAndPreservesAskOperatorResume(t *
 	if len(cleaned) != 3 {
 		t.Fatalf("expected 3 messages, got %d: %+v", len(cleaned), cleaned)
 	}
-	if len(cleaned[1].Content) != 2 || cleaned[1].Content[0].Signature != "sig1" {
-		t.Fatalf("expected unsigned thinking + orphan tool_use stripped, got %+v", cleaned[1].Content)
+	if len(cleaned[1].Content) != 3 || cleaned[1].Content[0].Thinking != "unsigned" || cleaned[1].Content[1].Signature != "sig1" {
+		t.Fatalf("expected empty thinking + orphan tool_use stripped and text-only thinking preserved, got %+v", cleaned[1].Content)
 	}
 	for _, b := range cleaned[2].Content {
 		if b.Type == llm.BlockToolResult {

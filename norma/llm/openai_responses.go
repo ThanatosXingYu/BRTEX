@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -45,13 +46,21 @@ type orReasoning struct {
 // function_call / function_call_output item. omitempty keeps each shape minimal
 // so the API sees exactly one well-formed variant per item.
 type orInputItem struct {
-	Type      string `json:"type,omitempty"`
-	Role      string `json:"role,omitempty"`
-	Content   string `json:"content,omitempty"`
-	CallID    string `json:"call_id,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Arguments string `json:"arguments,omitempty"`
-	Output    string `json:"output,omitempty"`
+	Type             string       `json:"type,omitempty"`
+	Role             string       `json:"role,omitempty"`
+	Content          any          `json:"content,omitempty"`
+	CallID           string       `json:"call_id,omitempty"`
+	Name             string       `json:"name,omitempty"`
+	Arguments        string       `json:"arguments,omitempty"`
+	Output           string       `json:"output,omitempty"`
+	ID               string       `json:"id,omitempty"`
+	EncryptedContent string       `json:"encrypted_content,omitempty"`
+	Summary          []orTextPart `json:"summary,omitempty"`
+}
+
+type orTextPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
 }
 
 type orTool struct {
@@ -65,7 +74,7 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 	body := orReq{
 		Model:           p.cfg.Model,
 		Instructions:    joinSystem(req.System),
-		Input:           toResponsesInput(req.Messages),
+		Input:           toResponsesInput(req.Messages, req.Thinking != "disabled"),
 		MaxOutputTokens: req.MaxTokens,
 		Temperature:     req.Temperature,
 		Stream:          stream,
@@ -83,42 +92,141 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 	return json.Marshal(body)
 }
 
-// toResponsesInput flattens neutral messages into Responses input items: text
-// becomes a role message (string content), tool_use becomes a function_call, and
-// tool_result becomes a function_call_output. Thinking blocks are dropped on
-// replay (mirrors the Chat Completions adapter's default and avoids echoing
-// provider-specific reasoning state the Responses API manages itself).
-func toResponsesInput(msgs []Message) []orInputItem {
-	var out []orInputItem
+const responsesReasoningSigPrefix = "openai-responses:v1:"
+
+// responsesReasoningState is the small amount of provider state that is not
+// represented by the neutral thinking text. DeepSeek's Responses endpoint
+// requires reasoning_text to be replayed, and OpenAI endpoints that use
+// encrypted reasoning require the item id and encrypted_content as well.
+type responsesReasoningState struct {
+	ID               string `json:"id,omitempty"`
+	EncryptedContent string `json:"encrypted_content,omitempty"`
+}
+
+func encodeResponsesReasoningState(id, encryptedContent string) string {
+	if id == "" && encryptedContent == "" {
+		return ""
+	}
+	state, _ := json.Marshal(responsesReasoningState{ID: id, EncryptedContent: encryptedContent})
+	return responsesReasoningSigPrefix + base64.RawURLEncoding.EncodeToString(state)
+}
+
+func decodeResponsesReasoningState(sig string) responsesReasoningState {
+	if !strings.HasPrefix(sig, responsesReasoningSigPrefix) {
+		return responsesReasoningState{}
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(sig, responsesReasoningSigPrefix))
+	if err != nil {
+		return responsesReasoningState{}
+	}
+	var state responsesReasoningState
+	if json.Unmarshal(raw, &state) != nil {
+		return responsesReasoningState{}
+	}
+	return state
+}
+
+func responsesReasoningItem(b ContentBlock) (orInputItem, bool) {
+	state := decodeResponsesReasoningState(b.Signature)
+	if strings.TrimSpace(b.Thinking) == "" && state.ID == "" && state.EncryptedContent == "" {
+		return orInputItem{}, false
+	}
+	item := orInputItem{
+		Type:             "reasoning",
+		ID:               state.ID,
+		EncryptedContent: state.EncryptedContent,
+	}
+	if strings.TrimSpace(b.Thinking) != "" {
+		item.Content = []orTextPart{{Type: "reasoning_text", Text: b.Thinking}}
+	}
+	return item, true
+}
+
+// toResponsesInput flattens neutral messages into Responses input items. The
+// Responses API is stateless here (store=false), so reasoning must be replayed
+// explicitly: DeepSeek's thinking mode rejects a continuation whose previous
+// reasoning_text was dropped.
+//
+// Each function_call must also stay immediately before its
+// function_call_output. Some models emit a text block AFTER a tool_use in the
+// same assistant turn (thinking → tool_use → text). Emitting blocks literally
+// would inject an assistant message between the call and its output, which
+// DeepSeek rejects with "No tool output found for tool call ...". We therefore
+// canonicalize each assistant turn to reasoning → text → function_call* and
+// each following user turn to function_call_output* → text. Orphan call/output
+// pairs are omitted so resumed or compacted histories cannot poison every
+// subsequent request.
+func toResponsesInput(msgs []Message, replayThinking bool) []orInputItem {
+	outputIDs := make(map[string]bool)
 	for _, m := range msgs {
-		role := string(m.Role)
-		var text strings.Builder
-		// flushText emits accumulated text as a role message, preserving block
-		// order: a text block that precedes a tool_use/tool_result must appear
-		// before that item in the input array, not after it.
-		flushText := func() {
-			if s := text.String(); s != "" {
-				out = append(out, orInputItem{Role: role, Content: s})
-				text.Reset()
+		for _, b := range m.Content {
+			if b.Type == BlockToolResult && b.ToolUseID != "" {
+				outputIDs[b.ToolUseID] = true
 			}
 		}
-		for _, b := range m.Content {
-			switch b.Type {
-			case BlockText:
-				text.WriteString(b.Text)
-			case BlockToolUse:
-				flushText()
+	}
+
+	var out []orInputItem
+	emittedCalls := make(map[string]bool)
+	for _, m := range msgs {
+		switch m.Role {
+		case RoleAssistant:
+			var text strings.Builder
+			var toolUses []ContentBlock
+			for _, b := range m.Content {
+				switch b.Type {
+				case BlockThinking:
+					if replayThinking {
+						if item, ok := responsesReasoningItem(b); ok {
+							out = append(out, item)
+						}
+					}
+				case BlockText:
+					text.WriteString(b.Text)
+				case BlockToolUse:
+					// An unanswered tool call is invalid input for the Responses
+					// API. Omitting it is safer than making the whole task fail.
+					if b.ID != "" && outputIDs[b.ID] {
+						toolUses = append(toolUses, b)
+					}
+				}
+			}
+			// Keep assistant text before the calls. A text block stored after a
+			// tool_use in the neutral message would otherwise break call/output
+			// adjacency on the Responses wire.
+			if s := text.String(); s != "" {
+				out = append(out, orInputItem{Role: string(RoleAssistant), Content: s})
+			}
+			for _, b := range toolUses {
 				args := string(b.Input)
 				if strings.TrimSpace(args) == "" {
 					args = "{}"
 				}
 				out = append(out, orInputItem{Type: "function_call", CallID: b.ID, Name: b.Name, Arguments: args})
-			case BlockToolResult:
-				flushText()
+				emittedCalls[b.ID] = true
+			}
+		case RoleUser:
+			var text strings.Builder
+			var results []ContentBlock
+			for _, b := range m.Content {
+				switch b.Type {
+				case BlockText:
+					text.WriteString(b.Text)
+				case BlockToolResult:
+					if emittedCalls[b.ToolUseID] {
+						results = append(results, b)
+					}
+				}
+			}
+			// Results first: they directly follow the function_call item emitted
+			// by the preceding assistant message.
+			for _, b := range results {
 				out = append(out, orInputItem{Type: "function_call_output", CallID: b.ToolUseID, Output: flattenText(b.Content)})
 			}
+			if s := text.String(); s != "" {
+				out = append(out, orInputItem{Role: string(RoleUser), Content: s})
+			}
 		}
-		flushText()
 	}
 	return out
 }
@@ -182,12 +290,15 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 	// and put the discriminator only in the JSON `type` field, so fall back to it.
 	var f struct {
 		Type string `json:"type"`
-		// output_item.added: item carries the function_call id/name.
+		// output_item.added/done: item carries provider state. A reasoning item's
+		// id and encrypted_content are required when replaying stored Responses.
 		Item struct {
-			Type      string `json:"type"`
-			CallID    string `json:"call_id"`
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
+			Type             string `json:"type"`
+			ID               string `json:"id"`
+			EncryptedContent string `json:"encrypted_content"`
+			CallID           string `json:"call_id"`
+			Name             string `json:"name"`
+			Arguments        string `json:"arguments"`
 		} `json:"item"`
 		Delta    string `json:"delta"` // *_text.delta / function_call_arguments.delta
 		Response struct {
@@ -212,6 +323,17 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 	case "response.output_item.added":
 		if f.Item.Type == "function_call" {
 			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name}, true, nil
+		}
+		if f.Item.Type == "reasoning" {
+			if sig := encodeResponsesReasoningState(f.Item.ID, f.Item.EncryptedContent); sig != "" {
+				return StreamEvent{Type: SEThinkingSignature, Text: sig}, true, nil
+			}
+		}
+	case "response.output_item.done":
+		if f.Item.Type == "reasoning" {
+			if sig := encodeResponsesReasoningState(f.Item.ID, f.Item.EncryptedContent); sig != "" {
+				return StreamEvent{Type: SEThinkingSignature, Text: sig}, true, nil
+			}
 		}
 	case "response.output_text.delta":
 		if f.Delta != "" {
@@ -291,9 +413,11 @@ func (u orUsage) norm() Usage {
 func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 	var r struct {
 		Output []struct {
-			Type    string `json:"type"`
-			Role    string `json:"role"`
-			Content []struct {
+			Type             string `json:"type"`
+			Role             string `json:"role"`
+			ID               string `json:"id"`
+			EncryptedContent string `json:"encrypted_content"`
+			Content          []struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"content"`
@@ -349,8 +473,9 @@ func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 					think.WriteString(c.Text)
 				}
 			}
-			if think.Len() > 0 {
-				blocks = append(blocks, ContentBlock{Type: BlockThinking, Thinking: think.String()})
+			sig := encodeResponsesReasoningState(item.ID, item.EncryptedContent)
+			if think.Len() > 0 || sig != "" {
+				blocks = append(blocks, ContentBlock{Type: BlockThinking, Thinking: think.String(), Signature: sig})
 			}
 		case "function_call":
 			args := item.Arguments

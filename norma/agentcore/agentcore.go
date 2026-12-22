@@ -416,8 +416,9 @@ func (s *Session) Resume(sessionID string) error {
 }
 
 // cleanResumed repairs resumed transcript history:
-//  1. strips BlockThinking blocks with an empty signature (e.g. an interrupted
-//     stream before signature arrival) and drops any emptied messages;
+//  1. strips empty BlockThinking blocks (e.g. an interrupted stream), while
+//     preserving text-only thinking used by OpenAI Responses and DeepSeek
+//     thinking mode, which do not attach Anthropic signatures;
 //  2. runs llm.PairToolBlocks across the full history (not only trailing turns)
 //     so non-trailing orphan tool_use / tool_result pairs are dropped cleanly.
 func cleanResumed(msgs []llm.Message) []llm.Message {
@@ -426,7 +427,7 @@ func cleanResumed(msgs []llm.Message) []llm.Message {
 		if m.Role == llm.RoleAssistant {
 			kept := make([]llm.ContentBlock, 0, len(m.Content))
 			for _, b := range m.Content {
-				if b.Type == llm.BlockThinking && strings.TrimSpace(b.Signature) == "" {
+				if b.Type == llm.BlockThinking && strings.TrimSpace(b.Thinking) == "" && strings.TrimSpace(b.Signature) == "" {
 					continue
 				}
 				kept = append(kept, b)
