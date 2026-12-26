@@ -128,18 +128,19 @@ func plannerTimeBudgetBlockNow(tc TaskClock) string {
 }
 
 func plannerTimeBudgetBlock(tc TaskClock, now time.Time) string {
+	clock := fmt.Sprintf("\n\n[Current server time]: current_time_utc=%s. Use this server clock for every relative scheduling horizon; a planner-created not_before must be no more than 3 hours after this time.", now.UTC().Format(time.RFC3339))
 	if tc.DeadlineUnix <= 0 {
-		return ""
+		return clock
 	}
 	rem := int64(time.Unix(tc.DeadlineUnix, 0).Sub(now) / time.Second)
 	if rem < 0 {
 		rem = 0
 	}
 	if tc.BudgetSeconds > 0 && rem*4 < int64(tc.BudgetSeconds) {
-		return fmt.Sprintf("\n\n[Task time budget]: remaining_seconds=%d (budget_seconds=%d; below 25%% of budget — focus mode: dispatch focused exploitation/verification intents only, NOT broad exploration seeds).", rem, tc.BudgetSeconds)
+		return clock + fmt.Sprintf("\n[Task time budget]: remaining_seconds=%d (budget_seconds=%d; below 25%% of budget — focus mode: dispatch focused exploitation/verification intents only, NOT broad exploration seeds).", rem, tc.BudgetSeconds)
 	}
 	if tc.BudgetSeconds > 0 {
-		return fmt.Sprintf("\n\n[Task time budget]: remaining_seconds=%d (budget_seconds=%d).", rem, tc.BudgetSeconds)
+		return clock + fmt.Sprintf("\n[Task time budget]: remaining_seconds=%d (budget_seconds=%d).", rem, tc.BudgetSeconds)
 	}
-	return fmt.Sprintf("\n\n[Task time budget]: remaining_seconds=%d.", rem)
+	return clock + fmt.Sprintf("\n[Task time budget]: remaining_seconds=%d.", rem)
 }

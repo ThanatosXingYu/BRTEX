@@ -448,8 +448,8 @@ func TestPlannerProgressSchedulesFutureIntentThenWaits(t *testing.T) {
 	if !sawFirstReq {
 		t.Fatal("provider did not capture the first planning request")
 	}
-	if sys := strings.Join(firstReq.System, "\n"); !strings.Contains(sys, "Never encode waiting as worker sleep") {
-		t.Fatal("rendered planner prompt is missing the scheduled-wait guidance")
+	if sys := strings.Join(firstReq.System, "\n"); !strings.Contains(sys, "Default to immediately executable work; schedule only a near-term exception") {
+		t.Fatal("rendered planner prompt is missing the near-term scheduled-work guidance")
 	}
 	descs := map[string]string{}
 	var schemaJSON strings.Builder
@@ -464,6 +464,7 @@ func TestPlannerProgressSchedulesFutureIntentThenWaits(t *testing.T) {
 		t.Fatalf("rendered add_intent description is missing scheduled-wait guidance: %q", descs["add_intent"])
 	}
 	if !strings.Contains(descs["report_planning_wait"], "existing matching future intent") ||
+		!strings.Contains(descs["report_planning_wait"], "at most ONE new add_intent") ||
 		!strings.Contains(descs["report_planning_wait"], "no ready or running work remains") {
 		t.Fatalf("rendered report_planning_wait description is missing wait guidance: %q", descs["report_planning_wait"])
 	}

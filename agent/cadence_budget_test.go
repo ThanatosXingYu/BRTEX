@@ -42,6 +42,12 @@ func TestPlannerTimeBudgetRenderingAndFocusThreshold(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			block := plannerTimeBudgetBlock(tc.tc, now)
+			if want := "current_time_utc=" + now.UTC().Format(time.RFC3339); !strings.Contains(block, want) {
+				t.Fatalf("expected current server clock %q in planner block %q", want, block)
+			}
+			if !strings.Contains(block, "not_before must be no more than 3 hours after this time") {
+				t.Fatalf("planner block is missing the near-term scheduling horizon: %q", block)
+			}
 			out := plannerRoundInput("lead", "situational"+block, "", "goal", "")
 			for _, sub := range tc.wantSubs {
 				if !strings.Contains(out, sub) {
