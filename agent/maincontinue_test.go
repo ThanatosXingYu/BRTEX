@@ -191,8 +191,10 @@ type stubStop struct {
 	blocking []string
 }
 
-func (s stubStop) PreToolUse(context.Context, string, []byte) (bool, string, []byte) { return false, "", nil }
-func (s stubStop) PostToolUse(context.Context, string, []byte, []byte, bool)        {}
+func (s stubStop) PreToolUse(context.Context, string, []byte) (bool, string, []byte) {
+	return false, "", nil
+}
+func (s stubStop) PostToolUse(context.Context, string, []byte, []byte, bool) {}
 func (s stubStop) Stop(context.Context, []llm.Message) (bool, []string, string) {
 	return s.prevent, s.blocking, ""
 }

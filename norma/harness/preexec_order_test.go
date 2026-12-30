@@ -13,7 +13,9 @@ import (
 )
 
 // inputHooks is a PreToolUse-only HookRunner for the ordering tests.
-type inputHooks struct{ pre func(in []byte) (bool, string, []byte) }
+type inputHooks struct {
+	pre func(in []byte) (bool, string, []byte)
+}
 
 func (h inputHooks) PreToolUse(_ context.Context, _ string, in []byte) (bool, string, []byte) {
 	return h.pre(in)

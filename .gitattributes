@@ -1,5 +1,6 @@
 *.bat text eol=crlf
 *.sh  text eol=lf
+*.go  text eol=lf
 # Match the format emitted by go mod tidy on every platform.
 /go.mod text eol=lf
 /go.sum text eol=lf

@@ -32,6 +32,7 @@ services:
       ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?Please set ARTEX_RUNNER_TOKEN in .env}
 
   artex-runner:
+    profiles: !reset []
     build:
       context: .
       dockerfile: Dockerfile.runner
