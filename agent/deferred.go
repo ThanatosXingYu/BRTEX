@@ -21,7 +21,7 @@ import (
 // breakpoint entirely (#809: planner/mainagent/chat rebilled the whole prompt
 // every round on instances without global MCP servers).
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
-	sysText += def.FindingGuidance + def.SkillIndex + def.DNSLogGuidance + def.SSRFVerificationGuidance
+	sysText += def.FindingGuidance + def.SkillIndex + def.DNSLogGuidance + def.SSRFEvidenceGuidance + def.SSRFVerificationGuidance
 	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
 	if block == "" {
 		s := []string{sysText}
@@ -71,7 +71,7 @@ func SkillIndexBlock(names []string) string {
 	if hidden := len(sorted) - shown; hidden > 0 {
 		tail = fmt.Sprintf(" (+%d more, all listed in the Skill tool)", hidden)
 	}
-	return "\n\n**Skills available to you** — before hunting a class of weakness, invoke the matching skill with the Skill tool (`Skill {\"name\": \"<skill>\"}`) and follow its phases; where the skill and your own plan disagree, the skill wins.\n" +
+	return "\n\n**Skills available to you** — before hunting a class of weakness, invoke the matching skill with the Skill tool (`Skill {\"name\": \"<skill>\"}`) and follow its phases; where the skill and your own plan disagree, the skill wins unless it conflicts with a code-owned scope, authorization, or evidence policy below.\n" +
 		b.String() + tail
 }
 

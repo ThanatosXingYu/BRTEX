@@ -18,6 +18,7 @@ import (
 // from history on a resumed session (design doc C2).
 type DeferredInfo struct {
 	DNSLogGuidance           string            // code-owned global callback policy, independent of skills
+	SSRFEvidenceGuidance     string            // code-owned SSRF evidence policy, independent of skills
 	SSRFVerificationGuidance string            // operator-configured verification destination, independent of skills
 	FindingGuidance          string            // derived from the final permitted tools, including DB overrides
 	SkillIndex               string            // names-only skill index for the system prompt ("" when no skills)
@@ -90,6 +91,7 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	out = applyToolRAG(ctx, agentKey, out, def.Deferred, bm25Score)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
 	def.DNSLogGuidance = dnslogGuidance
+	def.SSRFEvidenceGuidance = ssrfEvidenceGuidance
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}
@@ -98,6 +100,10 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 
 // This policy reaches all roles, even when dnslog is disabled or unbound.
 const dnslogGuidance = "\n\n**DNSLog / OAST policy**: Use the dnslog tool and the operator-configured global platform for callback allocation and polling. Never choose a public callback service or silently fall back to one. If the tool is unavailable, disabled, or fails, report the blocker and continue non-OAST checks; ask the operator to configure DNSLog or bind the tool. Do not invent callback domains or expose service credentials. For scanners, disable automatic OAST registration (Nuclei: -no-interactsh; BBOT: -c interactsh_disable=true); do not launch a separate Interactsh client with its public defaults. Use the allocated domain only within the authorized assessment. A callback is evidence to correlate with the test, not automatic vulnerability confirmation."
+
+// This policy reaches all roles, even when no operator-configured SSRF
+// verification URL is set and when a skill is loaded.
+const ssrfEvidenceGuidance = "\n\n**SSRF evidence policy**: A private, loopback, link-local, or otherwise internal address in an HTTP Host header is not SSRF evidence and must not be validated, reported, or escalated as SSRF. Host only selects a virtual host on the authorized target; it does not change the TCP destination. Do not scan or contact the internal address named in Host on that basis. Record such an observation as Host-header/vhost routing only. SSRF validation requires a destination supplied through a URL, query, or body parameter (or another explicit server-side fetch input), plus target-side proof that the authorized target server itself fetched the internal destination (a target response or target-originated callback)."
 
 // guardPanic turns a panicking tool handler into an ordinary tool error. The
 // harness runs each tool on its own goroutine, so a panic inside a handler can't
