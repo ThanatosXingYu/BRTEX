@@ -200,10 +200,13 @@ type ToolSet struct {
 	// Wired for workers; nil elsewhere → falls back to notify (bare wake).
 	notifyFinding func(intentID int64, summary string)
 	// resumeTask, if set, revives the task after a graph change that should make a
-	// stopped task run again (currently: set_goals adds a goal). It flips a terminal/
-	// paused task back to running and (re)starts the engine loops — a plain notify()
-	// can't, because the planner's terminal gate swallows wakes. Wired ONLY for the
-	// main agent (human steering); nil for the goals decomposer and workers.
+	// stopped task run again (currently: set_goals adds a goal or the main agent
+	// injects an intent). It flips a terminal/paused task back to running and
+	// (re)starts the engine loops — a plain notify() can't, because the planner's
+	// terminal gate swallows wakes. Tool calls run this asynchronously: admission
+	// may need scheduler or process cleanup, and it must not hold the model's tool
+	// result (or deadlock against the active chat turn). Wired ONLY for callers
+	// that manage an existing task; nil for the goals decomposer and workers.
 	resumeTask func()
 	// notifyGoal, if set, wakes the planner AND records ONE "human added N goals: …"
 	// trigger for a whole set_goals call (batch-aware — one call, one trigger, not
@@ -1609,8 +1612,8 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			// no-op when the planner itself calls add_intent and doesn't disturb its
 			// normal intent production. The intent node is already created above (open),
 			// so it won't be misjudged as drained on revival.
-			if createdAny && t.resumeTask != nil {
-				t.resumeTask()
+			if createdAny {
+				t.resumeTaskAsync()
 			}
 
 			if !batch { // single: keep the original return
@@ -2714,9 +2717,7 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 				// The main agent adds a goal at runtime → pull a completed/paused task back
 				// to running (the terminal gate swallows plain notifies; an explicit revive
 				// is required). Only mainagent has this callback wired; decomposer/worker are nil.
-				if t.resumeTask != nil {
-					t.resumeTask()
-				}
+				t.resumeTaskAsync()
 			}
 
 			if !batch { // single: keep the original return
@@ -2731,6 +2732,15 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 			}
 			return jsonResult(out)
 		})
+}
+
+// resumeTaskAsync keeps control-plane admission off the model tool path.
+// The callback owns the task/server state and does not depend on this tool
+// call's context, so it is safe to finish after the tool result is emitted.
+func (t *ToolSet) resumeTaskAsync() {
+	if t.resumeTask != nil {
+		go t.resumeTask()
+	}
 }
 
 type constraintItem struct {
